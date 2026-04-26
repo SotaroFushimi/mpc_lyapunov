@@ -1,0 +1,256 @@
+================================================================================
+MPC-style Lyapunov Learning & Verification — Architecture Explanation
+================================================================================
+
+1. OVERVIEW
+================================================================================
+
+This project jointly learns a Lyapunov function V(x) and a control policy pi(x)
+for nonlinear dynamical systems, with formal verification via auto_LiRPA
+(Alpha-beta CROWN). The key innovation is an "MPC-style" (Action Chunking)
+computational graph that prevents the bound explosion problem inherent in
+autoregressive multi-step verification.
+
+
+2. THE BOUND EXPLOSION PROBLEM (Motivation)
+================================================================================
+
+In the conventional approach (e.g., CT-BaB with n_steps > 1), the policy NN
+is called recursively inside the dynamics loop:
+
+    x_{t+1} = f(x_t, pi(x_t))
+    x_{t+2} = f(x_{t+1}, pi(x_{t+1}))
+    ...
+
+When auto_LiRPA propagates bounds through this graph, the policy NN pi appears
+m times nested inside the dynamics f. Each NN evaluation introduces relaxation
+error, and these errors compound multiplicatively:
+
+    Bound width at step k ~ O(relaxation_error^k)
+
+This makes verification of multi-step stability conditions practically impossible
+for m > 2-3 steps.
+
+
+3. THE MPC-STYLE SOLUTION
+================================================================================
+
+Our approach calls the policy NN exactly ONCE:
+
+    u_flat = pi(x_t)        # Output: [u_0, u_1, ..., u_{m-1}] all at once
+
+Then the dynamics are unrolled using these pre-computed actions:
+
+    x_{t+1} = f(x_t,   u_0)     # f is analytic (sin, cos, +, *)
+    x_{t+2} = f(x_{t+1}, u_1)
+    ...
+
+The Lyapunov function V is evaluated at each step independently:
+
+    V_0 = V(x_t), V_1 = V(x_{t+1}), ..., V_m = V(x_{t+m})
+
+Why this is better for bound propagation:
+  - Policy NN: bounded only ONCE (not m times)
+  - Dynamics f: analytic operations (sin, +, *) have specialized tight bound
+    operators in auto_LiRPA
+  - Lyapunov NN: evaluated m+1 times, but each on a DIFFERENT input.
+    There is no recursive composition V(f(V(f(...)))). auto_LiRPA bounds
+    each V(x_k) independently using the bounds on x_k.
+
+Bound width at step k ~ O(dynamics_relaxation * k + NN_relaxation)
+instead of O(NN_relaxation^k).
+
+
+4. DIRECTORY STRUCTURE
+================================================================================
+
+mpc_lyapunov/
+  config.py       Hyperparameters (system physics, network sizes, training)
+  nn.py           Base FFNet (feedforward network, auto_LiRPA compatible)
+  models.py       MPCPolicyNet + LyapunovNet
+  dynamics.py     InvertedPendulumDynamics + rollout function
+  loss.py         Multi-step Lyapunov decrease loss
+  attack.py       PGD adversarial attack (extracted module)
+  verifier.py     CTBaB_Wrapper + BoundedModule creation + build_models factory
+  train.py        Joint empirical + verified training loop
+  evaluate.py     ROA visualization & trajectory simulation
+
+
+5. MODULE DETAILS
+================================================================================
+
+5.1 models.py — MPCPolicyNet
+─────────────────────────────
+  Input:  x_t (batch, state_dim)
+  Output: u_flat (batch, horizon * action_dim)  — FLAT 2D tensor
+
+  Design choices:
+  - Output is kept flat (not reshaped to 3D) because auto_LiRPA's
+    BoundReshape + BoundGetitem on 3D perturbed tensors is fragile.
+  - Actions are extracted via 2D slicing: u_flat[:, k*ad:(k+1)*ad]
+  - Clamping uses double-ReLU trick (same as CT-BaB):
+      clamp(x, lo, hi) = -(relu(hi - relu(x - lo) - lo) - hi)
+    This avoids torch.clamp which auto_LiRPA does not support natively.
+
+5.2 models.py — LyapunovNet
+─────────────────────────────
+  Input:  x (batch, state_dim)
+  Output: V (batch, 1)  — non-negative scalar, V(0) = 0
+
+  Structure:
+    V(x) = V_psd(x) + V_nn(x)
+
+  V_psd(x) = || Q x ||_1        where Q = eps*I + R^T R (positive definite)
+  V_nn(x)  = | phi(x) - phi(0) |    (NN residual, zero at origin)
+
+  Positive-definiteness proof:
+  - V(0) = ||Q * 0||_1 + |phi(0) - phi(0)| = 0
+  - For x != 0: Q is invertible (min eigenvalue >= eps > 0), so Qx != 0,
+    therefore ||Qx||_1 > 0. Also V_nn >= 0. So V(x) > 0.
+  - The L1 norm is computed as relu(a) + relu(-a) for auto_LiRPA compatibility.
+
+5.3 dynamics.py — InvertedPendulumDynamics
+───────────────────────────────────────────
+  Explicit Euler integration of the inverted pendulum:
+    theta_ddot = (-beta/ml^2) * theta_dot + (g/l) * sin(theta) + u/ml^2
+    theta_next     = theta     + dt * theta_dot
+    theta_dot_next = theta_dot + dt * theta_ddot
+
+  auto_LiRPA compatibility:
+  - All operations are pure tensor math (no in-place ops)
+  - State components extracted via slicing x[:, 0:1] (not indexing x[:, 0])
+  - torch.sin is supported by auto_LiRPA's BoundSin operator
+  - Physics constants stored as buffers (register_buffer) so they move with
+    .to(device)
+
+5.4 dynamics.py — rollout()
+───────────────────────────
+  Returns a list of tensors [x_0, x_1, ..., x_m], NOT a stacked tensor.
+  torch.stack on tensors with different perturbation histories causes
+  inhomogeneous shape errors in auto_LiRPA's interval_propagate.
+
+5.5 loss.py — MultiStepLyapunovLoss
+─────────────────────────────────────
+  Stability condition (Generalized Lyapunov with discount):
+
+    F(x) = (1/m) * sum_{k=1}^{m} gamma^{k-1} * V(x_{t+k})
+           - (1 - kappa) * V(x_t)  <  0
+
+  - gamma: discount factor (0.95), weights future V values
+  - kappa: exponential stability margin, ensures V decreases by at least
+    kappa * V(x_t) per step
+  - Division by m normalizes for different horizon lengths
+
+  Provides:
+  - empirical_loss: hinge loss relu(F(x)) on sampled points inside V <= rho
+  - rho_loss: encourages coverage of sublevel set (gradient-connected zero)
+
+5.6 verifier.py — CTBaB_Wrapper
+─────────────────────────────────
+  End-to-end nn.Module wrapping the entire pipeline for auto_LiRPA:
+
+    x -> policy(x) -> u_flat -> loop{ dynamics.step + lyapunov } -> F(x)
+
+  Output: (batch, 2) = [F_val, V_0]
+  - F_val: decrease condition (want < 0)
+  - V_0: for sublevel set check (V_0 <= rho)
+
+  The loop in forward() is unrolled during auto_LiRPA tracing — each
+  iteration adds nodes to the computation graph linearly.
+
+  Also provides:
+  - build_models(): Single factory for all model construction
+  - create_bounded_model(): Wraps with BoundedModule
+  - get_verified_bounds(): Computes upper bounds via IBP/CROWN/alpha-CROWN
+    Uses bound_lower=False for 2x speedup (only upper bound needed)
+
+5.7 attack.py — pgd_attack
+───────────────────────────
+  PGD adversarial attack to find worst-case states maximizing F(x).
+  Multiple random restarts, projected gradient ascent within [x_L, x_U].
+
+5.8 train.py — Training Loop
+──────────────────────────────
+  Three loss components combined per epoch:
+
+  1. Empirical loss (w_empirical):
+     Random samples from domain, compute F(x) via rollout + V evaluation.
+
+  2. Adversarial loss (w_empirical):
+     PGD attack finds worst-case points, same loss computation.
+
+  3. Verified loss (w_verified):
+     auto_LiRPA computes UPPER BOUND of F(x) over sub-regions.
+     If UB < 0, the decrease condition is PROVEN for that region.
+     Otherwise relu(UB) penalizes the bound.
+
+  4. Rho loss (w_rho):
+     Encourages sublevel set {V(x) <= rho} to cover training samples.
+
+5.9 evaluate.py — ROA Visualization
+─────────────────────────────────────
+  Three-panel plot:
+  1. V(x) level sets with rho contour
+  2. F(x) heatmap (green = stable, red = violation)
+  3. Binary ROA: {x : V(x) <= rho AND F(x) < 0}
+
+  Also simulates closed-loop trajectories with receding-horizon control
+  (apply u_0 from policy, re-plan at next state).
+
+
+6. AUTO_LIRPA COMPATIBILITY PATTERNS
+================================================================================
+
+Pattern                         | Why
+────────────────────────────────|──────────────────────────────────────
+|a| = relu(a) + relu(-a)       | torch.abs not supported
+clamp via double-ReLU           | torch.clamp not supported
+2D flat tensor, no 3D reshape   | BoundReshape + BoundGetitem fragile
+x[:, 0:1] not x[:, 0]          | Keeps tensor 2D for bound propagation
+No in-place ops (+=, etc.)      | Breaks autograd graph tracing
+List of tensors, not stack      | Stack on heterogeneous perturbations fails
+Constants via register_buffer   | Moves with device, traced correctly
+phi(self.origin) for V(0)       | Constant branch, no perturbation
+bound_lower=False               | Only UB needed, 2x speedup
+infer_batch_dim: []             | Manual batch dim for custom graphs
+
+
+7. RELATIONSHIP TO EXISTING REPOSITORIES
+================================================================================
+
+CT-BaB (../CT-BaB/):
+  - ModelControl.forward() ~ CTBaB_Wrapper.forward()
+  - LyapunovLoss ~ MultiStepLyapunovLoss
+  - NeuralNetworkController ~ MPCPolicyNet (but MPCPolicyNet outputs m steps)
+  - NeuralNetworkLyapunov ~ LyapunovNet (same V_psd + V_nn structure)
+  - Key difference: CT-BaB calls controller m times (autoregressive),
+    we call it once (action chunking)
+
+Generalized_Policy_Stability (../Generalized_Policy_Stability/):
+  - StepNet for learned sigma weights ~ our fixed gamma discount
+  - Multi-step V formulation is similar
+  - Key difference: GPS uses autoregressive rollout, we use MPC-style
+
+alpha-beta-CROWN (../alpha-beta-CROWN/):
+  - Source of auto_LiRPA library
+  - Must be on PYTHONPATH for imports
+  - Supports: BoundSin, BoundRelu, BoundLinear, BoundReshape, etc.
+
+
+8. RUNNING THE CODE
+================================================================================
+
+Environment setup:
+  conda activate GenLyap_CROWN
+  export PYTHONPATH=/path/to/alpha-beta-CROWN/auto_LiRPA
+
+Training:
+  cd mpc_lyapunov
+  python train.py --epochs 200 --horizon 5 --device cuda
+
+Evaluation:
+  python evaluate.py --checkpoint outputs/final_model.pt --device cuda
+
+================================================================================
+END
+================================================================================

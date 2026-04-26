@@ -1,0 +1,81 @@
+"""Configuration for MPC-style Lyapunov learning & verification.
+
+Defaults are aligned with CT-BaB's `pendulum_small_torque` configuration so
+that the two-method benchmark (CT-BaB m=1 vs MPC chunked m=3) operates on the
+same physics, the same ROI, and the same controller / Lyapunov capacities.
+The single source of truth for the physics constants is
+`benchmark/pendulum_params.py`; this dataclass mirrors those values for
+backwards-compatibility with existing scripts.
+"""
+
+from dataclasses import dataclass, field
+from typing import List, Union
+
+
+@dataclass
+class Config:
+    # System (state = (theta, theta_dot), inverted pendulum, upright origin)
+    state_dim: int = 2
+    action_dim: int = 1
+    horizon: int = 3            # m = 3 chunked horizon (per IMPLEMENTATION_PLAN)
+
+    # Pendulum physics — small-torque variant from CT-BaB:
+    # CT-BaB/models/control.py:get_dynamics("pendulum_small_torque") uses
+    # PendulumDynamics(max_u=0.75) wrapped with dt=0.05 Explicit Euler.
+    mass: float = 0.15
+    length: float = 0.5
+    damping: float = 0.1
+    gravity: float = 9.81
+    dt: float = 0.05
+    max_torque: float = 0.75
+
+    # Controller (CT-BaB controller_depth=4, controller_width=8, ReLU)
+    policy_hidden: Union[int, List[int]] = 8
+    policy_depth: int = 4
+    policy_activation: str = "relu"
+
+    # Lyapunov network (CT-BaB lyapunov_depth=4, lyapunov_width=[16,16,8],
+    # R_rows=3, eps=0.01, leaky_relu, psd_form=L1)
+    lyap_hidden: List[int] = field(default_factory=lambda: [16, 16, 8])
+    lyap_depth: int = 4
+    lyap_eps: float = 0.01
+    lyap_R_rows: int = 3
+    lyap_activation: str = "leaky_relu"
+
+    # Training
+    batch_size: int = 256
+    lr: float = 1e-3
+    epochs: int = 200
+    grad_clip: float = 1.0
+
+    # Verification (CT-BaB single-step uses kappa=0.001; multi-step P uses
+    # the same role here as 'alpha' in CT-BaB's mstep config). gamma is the
+    # geometric discount in our F(x) aggregation.
+    gamma: float = 0.95
+    kappa: float = 0.001
+    rho: float = 1.0
+    bound_method: str = "CROWN"  # IBP, CROWN, alpha-CROWN
+
+    # Domain (state-space ROI for training/verification — CT-BaB
+    # pendulum_small_torque.yaml: lower_limit=[-12,-12], upper_limit=[12,12])
+    state_lower: List[float] = field(default_factory=lambda: [-12.0, -12.0])
+    state_upper: List[float] = field(default_factory=lambda: [12.0, 12.0])
+
+    # Loss weights
+    w_empirical: float = 1.0
+    w_verified: float = 1.0
+    w_rho: float = 0.1
+
+    # PGD attack
+    pgd_steps: int = 50
+    pgd_restarts: int = 10
+
+    # Evaluation (200x200 grid over ROI matches benchmark/overlay_roa)
+    grid_resolution: int = 200
+
+    # Device
+    device: str = "cuda"
+
+    # Logging
+    log_interval: int = 10
+    save_interval: int = 50

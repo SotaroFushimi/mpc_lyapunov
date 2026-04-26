@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Training artifacts (large, regeneratable)
+outputs/
+benchmark/runs/
+logs/
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.npy
+
+# Plots / generated figures
+*.png
+*.pdf
+*.svg
+!RESEARCH_FRAMEWORK*.pdf
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+
+# Local secrets / env
+.env
+.env.local
+
+# Claude / agent state (keep settings shareable but not local overrides)
+.claude/settings.local.json
+.omc/
