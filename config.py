@@ -70,6 +70,13 @@ class Config:
     mode: str = "block"
     epsilon_inner: float = 0.05
 
+    # Wrapper output layout (only used when mode="receding"). See
+    # PLAN_RECEDING_U_BAB.md §2.2.1.
+    #   "compact": (B, 2) = [F, V_0]               -- legacy, no ROI bound
+    #   "ctbab"  : (B, 1+1+2*x_dim) CT-BaB-compatible layout used by the
+    #              ported LyapunovLoss + training-time BaB.
+    wrapper_output_format: str = "compact"
+
     # Domain (state-space ROI for training/verification — CT-BaB
     # pendulum_small_torque.yaml: lower_limit=[-12,-12], upper_limit=[12,12])
     state_lower: List[float] = field(default_factory=lambda: [-12.0, -12.0])

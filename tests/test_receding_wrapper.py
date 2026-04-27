@@ -17,7 +17,7 @@ from config import Config
 from verifier import build_models, create_bounded_model, get_verified_bounds
 
 
-def _cfg_receding(device="cpu"):
+def _cfg_receding(device="cpu", output_format="compact"):
     cfg = Config()
     cfg.horizon = 3
     cfg.device = device
@@ -25,6 +25,7 @@ def _cfg_receding(device="cpu"):
     cfg.sigma_weights = [0.3, 1.5, 1.2]
     cfg.kappa = 0.001
     cfg.epsilon_inner = 0.05
+    cfg.wrapper_output_format = output_format
     return cfg
 
 
@@ -90,6 +91,108 @@ def test_auto_lirpa_traces_wrapper():
     assert torch.isfinite(ub).all()
 
 
+def test_forward_ctbab_format_shape_and_signs():
+    """ctbab format: (B, 1+1+2*x_dim) with column 0 = -V_0, column 1 = F."""
+    cfg = _cfg_receding("cpu", output_format="ctbab")
+    policy, lyap, dyn, wrap = build_models(cfg, torch.device("cpu"))
+    x = torch.randn(7, 2)
+    out = wrap(x)
+    expected_cols = 1 + 1 + 2 * cfg.state_dim                  # 6 for pendulum
+    assert out.shape == (7, expected_cols), out.shape
+
+    # Column 0 must equal -V_0 (sign-flipped), column 1 must equal F (raw).
+    V_0 = lyap(x)
+    assert torch.allclose(out[:, 0:1], -V_0, atol=1e-6)
+
+    # Reproduce F by hand (same logic as test_forward_F_matches_hand_computation)
+    from loss import RecedingHorizonULoss
+    nu = cfg.action_dim
+    u1 = policy(x); chunk1 = [x]
+    cur = x
+    for k in range(cfg.horizon):
+        cur = dyn.step(cur, u1[:, k*nu:(k+1)*nu]); chunk1.append(cur)
+    x_tp1 = chunk1[1]
+    u2 = policy(x_tp1); chunk2 = [x_tp1]
+    cur = x_tp1
+    for k in range(cfg.horizon):
+        cur = dyn.step(cur, u2[:, k*nu:(k+1)*nu]); chunk2.append(cur)
+    Vc1 = torch.stack([lyap(z) for z in chunk1], dim=1)
+    Vc2 = torch.stack([lyap(z) for z in chunk2], dim=1)
+    F_ref = RecedingHorizonULoss(
+        sigma_weights=[0.3, 1.5, 1.2], kappa=0.001, rho=1.0,
+        epsilon_inner=0.05,
+    )._compute_F(Vc1, Vc2)
+    assert torch.allclose(out[:, 1:2], F_ref, atol=1e-5)
+
+
+def test_forward_ctbab_roi_violations_K1():
+    """For points whose x_1 is inside ROI, ROI violation columns must be 0.
+    For points whose x_1 falls outside ROI, the relevant column must be > 0.
+    """
+    cfg = _cfg_receding("cpu", output_format="ctbab")
+    cfg.state_lower = [-1.0, -1.0]                             # tighten ROI to force violation
+    cfg.state_upper = [1.0, 1.0]
+    policy, lyap, dyn, wrap = build_models(cfg, torch.device("cpu"))
+
+    # Sample a batch; some points will have x_1 outside [-1, 1]^2 because
+    # dynamics + saturated policy can move them ~unit per step at large angles.
+    x = torch.linspace(-3.0, 3.0, 16).view(-1, 1).repeat(1, 2)
+    out = wrap(x)
+
+    # Compute x_1 by hand
+    nu = cfg.action_dim
+    u1 = policy(x)
+    x_1 = dyn.step(x, u1[:, 0:nu])
+
+    lo = torch.tensor(cfg.state_lower).view(1, -1)
+    hi = torch.tensor(cfg.state_upper).view(1, -1)
+    lower_vio_ref = torch.relu(lo - x_1)                       # (B, 2)
+    upper_vio_ref = torch.relu(x_1 - hi)                       # (B, 2)
+
+    # Columns 2..3 = lower violation, 4..5 = upper violation
+    assert torch.allclose(out[:, 2:4], lower_vio_ref, atol=1e-5), \
+        f"lower violation mismatch: {out[:,2:4]} vs {lower_vio_ref}"
+    assert torch.allclose(out[:, 4:6], upper_vio_ref, atol=1e-5), \
+        f"upper violation mismatch: {out[:,4:6]} vs {upper_vio_ref}"
+
+    # At least one row in the test batch must hit the upper edge (sanity).
+    assert (upper_vio_ref > 0).any() or (lower_vio_ref > 0).any(), \
+        "test batch did not exercise any ROI violation; tighten ROI further"
+
+
+def test_compact_and_ctbab_F_agree():
+    """Compact's column 0 (F) must equal ctbab's column 1 (F) for same nets."""
+    cfg_c = _cfg_receding("cpu", output_format="compact")
+    p, l, d, w_c = build_models(cfg_c, torch.device("cpu"))
+
+    cfg_b = _cfg_receding("cpu", output_format="ctbab")
+    # Build a SECOND wrapper sharing the same nets (so signs and outputs match
+    # except for layout). Copy state_dicts to ensure identical params.
+    p2, l2, d2, w_b = build_models(cfg_b, torch.device("cpu"))
+    p2.load_state_dict(p.state_dict()); l2.load_state_dict(l.state_dict())
+    # dynamics has no learnable params; physics is fixed.
+
+    x = torch.randn(5, 2)
+    out_c = w_c(x)                         # (B, 2)
+    out_b = w_b(x)                         # (B, 6)
+    assert torch.allclose(out_c[:, 0:1], out_b[:, 1:2], atol=1e-6), \
+        "F differs between compact and ctbab"
+    assert torch.allclose(out_c[:, 1:2], -out_b[:, 0:1], atol=1e-6), \
+        "V_0 sign convention mismatch"
+
+
+def test_auto_lirpa_traces_ctbab_wrapper():
+    """auto_LiRPA must trace the ctbab-format graph (extra ReLU columns)."""
+    cfg = _cfg_receding("cpu", output_format="ctbab")
+    policy, lyap, dyn, wrap = build_models(cfg, torch.device("cpu"))
+    bm = create_bounded_model(wrap, cfg.state_dim, torch.device("cpu"))
+    x_L = torch.tensor([[-0.1, -0.1]])
+    x_U = torch.tensor([[0.1, 0.1]])
+    ub = get_verified_bounds(bm, x_L, x_U, method="CROWN")
+    assert ub.shape == (1, 1 + 1 + 2 * cfg.state_dim)
+    assert torch.isfinite(ub).all()
+
+
 def test_train_5_epochs_receding_mode_no_nan():
     """Smoke: 5 epochs of receding-mode training must finish without NaN.
 
@@ -121,6 +224,10 @@ def _run():
         test_forward_returns_F_and_V0,
         test_forward_F_matches_hand_computation,
         test_auto_lirpa_traces_wrapper,
+        test_forward_ctbab_format_shape_and_signs,
+        test_forward_ctbab_roi_violations_K1,
+        test_compact_and_ctbab_F_agree,
+        test_auto_lirpa_traces_ctbab_wrapper,
         test_train_5_epochs_receding_mode_no_nan,
     ]
     n_pass = n_fail = 0

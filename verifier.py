@@ -123,7 +123,7 @@ class CTBaB_Wrapper(nn.Module):
 
 class RecedingU_Wrapper(nn.Module):
     """End-to-end verification graph for the receding-horizon U-decrease
-    (Method 2′, per PLAN_RECEDING_U.md).
+    (Method 2′, per PLAN_RECEDING_U.md and PLAN_RECEDING_U_BAB.md).
 
     Forward pass:
 
@@ -139,14 +139,31 @@ class RecedingU_Wrapper(nn.Module):
         U_t+1 = V_1 + σ_1 V'_2 + σ_2 V'_3 + σ_3 V'_4
         F     = U_t+1 − (1 − κ) U_t
 
-    Output: (batch, 2) -- column 0 = F, column 1 = V_0.
-    Same signature as CTBaB_Wrapper so train.py and the BaB driver are
-    indifferent to which wrapper they receive.
+    Output formats (selected via ``output_format``):
+
+      ``"compact"`` (default, backward-compat):
+          (batch, 2) = [F, V_0]
+          Used by the legacy random-sampling trainer and the existing ROA
+          grid exporter.
+
+      ``"ctbab"`` (Phase 1 of PLAN_RECEDING_U_BAB):
+          (batch, 1 + 1 + 2*x_dim) = [-V_0, F, ReLU(state_lower - x_1),
+                                              ReLU(x_1 - state_upper)]
+          Output convention matches CT-BaB's ``ModelControl.forward`` so the
+          ported ``LyapunovLoss`` (3-mode empirical/verified/rho) and the
+          BaB splitter can drive both methods. K=1: only x_1 = φ(x_t)
+          (the receding-horizon deployment state) is required to stay
+          inside the ROI; deeper unrolled states (x_2, x_3, x'_2..x'_4)
+          enter only the F decrease term, not the ROI containment term.
+          See PLAN_RECEDING_U_BAB.md §2.2.1 for the rationale and §5.1
+          for the K=1 vs K=6 trade-off.
     """
 
     def __init__(self, policy: MPCPolicyNet, lyapunov: LyapunovNet,
                  dynamics: InvertedPendulumDynamics,
-                 sigma_weights, kappa: float = 0.001):
+                 sigma_weights, kappa: float = 0.001,
+                 output_format: str = "compact",
+                 state_lower=None, state_upper=None):
         super().__init__()
         self.policy = policy
         self.lyapunov = lyapunov
@@ -162,6 +179,26 @@ class RecedingU_Wrapper(nn.Module):
             "sigma_weights",
             torch.tensor(list(sigma_weights), dtype=torch.float32),
         )
+
+        if output_format not in ("compact", "ctbab"):
+            raise ValueError(
+                f"output_format={output_format!r} not in {{'compact','ctbab'}}"
+            )
+        self.output_format = output_format
+        if output_format == "ctbab":
+            if state_lower is None or state_upper is None:
+                raise ValueError(
+                    "output_format='ctbab' requires state_lower and "
+                    "state_upper for K=1 ROI containment violation columns"
+                )
+            self.register_buffer(
+                "state_lower",
+                torch.as_tensor(list(state_lower), dtype=torch.float32),
+            )
+            self.register_buffer(
+                "state_upper",
+                torch.as_tensor(list(state_upper), dtype=torch.float32),
+            )
 
     def _unroll_chunk(self, x0: torch.Tensor, u_flat: torch.Tensor) -> list:
         """Open-loop unroll: returns [x0, x1, ..., x_m] (length m+1)."""
@@ -198,7 +235,22 @@ class RecedingU_Wrapper(nn.Module):
             U_tp1 = U_tp1 + self.sigma_weights[k - 1] * self.lyapunov(states2[k])
 
         F_val = U_tp1 - (1.0 - self.kappa) * U_t
-        return torch.cat([F_val, V_0], dim=-1)                 # (B, 2)
+
+        if self.output_format == "compact":
+            return torch.cat([F_val, V_0], dim=-1)             # (B, 2)
+
+        # CT-BaB-compatible layout. Sign of V is flipped to match
+        # ``LyapunovLoss._get_*_loss`` which reads ``lyapunov_x = -y[:, 0]``.
+        # ROI containment is K=1: only x_1 (= φ(x_t)) is required to stay in
+        # the ROI for one-step receding-horizon invariance.
+        # Broadcast bounds shape (x_dim,) over (B, x_dim) — keeps the
+        # constant operand free of any batch dim per auto_LiRPA's expectation.
+        x_1 = states1[1]
+        roi_lower_vio = torch.relu(self.state_lower - x_1)     # (B, x_dim)
+        roi_upper_vio = torch.relu(x_1 - self.state_upper)     # (B, x_dim)
+        return torch.cat(
+            [-V_0, F_val, roi_lower_vio, roi_upper_vio], dim=-1
+        )                                                       # (B, 1+1+2*x_dim)
 
 
 def build_models(cfg, device, emit_trajectory: bool = False):
@@ -243,9 +295,13 @@ def build_models(cfg, device, emit_trajectory: bool = False):
             raise NotImplementedError(
                 "emit_trajectory not supported in receding mode (unused by our BaB)"
             )
+        fmt = getattr(cfg, "wrapper_output_format", "compact")
         wrapper = RecedingU_Wrapper(
             policy=policy, lyapunov=lyapunov, dynamics=dynamics,
             sigma_weights=sigma, kappa=cfg.kappa,
+            output_format=fmt,
+            state_lower=getattr(cfg, "state_lower", None),
+            state_upper=getattr(cfg, "state_upper", None),
         ).to(device)
     else:
         raise ValueError(
