@@ -93,7 +93,10 @@ class Config:
     split_loss: str = "loss"           # 'loss' or 'violation'
     split_batch_size: Optional[int] = None
     unsafe_threshold: float = 0.0      # mark a domain unsafe if max viol > this
-    bab_split_interval: int = 1        # epochs between BaB split passes (Task 5)
+    bab_split_interval: int = 1        # epochs between BaB split passes
+    bab_max_num_domains: int = 4096    # cap on the input-box pool size
+    bab_split_start_epoch: int = 1     # epoch at which BaB splits begin
+    bab_split_end_epoch: int = -1      # last epoch to split (-1 = no upper limit)
 
     # Domain (state-space ROI for training/verification — CT-BaB
     # pendulum_small_torque.yaml: lower_limit=[-12,-12], upper_limit=[12,12])

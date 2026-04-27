@@ -259,6 +259,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
     from dataset import prepare_dataset, get_data_loader
     from bound_utils import get_bounds
     from attack import PGD
+    from split import input_split
 
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     print(f"[receding-bab] device={device}, output_dir={output_dir}")
@@ -317,7 +318,14 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
 
         last_loss = last_loss_v = last_loss_e = last_loss_rho = 0.0
         last_n_safe = last_n_in = 0
-        for x_L_cpu, x_U_cpu, _idx in loader:
+        last_n_unsafe_split = 0
+        do_split = (
+            epoch >= cfg.bab_split_start_epoch
+            and (cfg.bab_split_end_epoch < 0
+                 or epoch <= cfg.bab_split_end_epoch)
+            and (epoch % cfg.bab_split_interval == 0)
+        )
+        for x_L_cpu, x_U_cpu, idx_cpu in loader:
             step += 1
             x_L = x_L_cpu.to(device)
             x_U = x_U_cpu.to(device)
@@ -363,12 +371,45 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
             torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             optimizer.step()
 
+            # ----- training-time BaB ----------------------------------- #
+            # Queue input-domain splits for unsafe in-band rows. Splits
+            # are accumulated across the whole epoch and realised by a
+            # single dataset.commit_split() at epoch end (mirrors
+            # CT-BaB/train.py: line 320-336 + 355-356).
+            if do_split:
+                unsafe = (~ret_ver["safe"]) & ret_ver["inside"]
+                if unsafe.any():
+                    cap = (cfg.bab_max_num_domains - len(dataset)
+                           - dataset.pending_domains)
+                    n_split = min(int(unsafe.sum().item()), cap)
+                    if n_split > 0:
+                        idx_dev = idx_cpu.to(device)
+                        unsafe_pos = unsafe.nonzero(as_tuple=True)[0][:n_split]
+                        mask = torch.zeros_like(unsafe)
+                        mask[unsafe_pos] = True
+                        input_split(
+                            dataset, x_L=x_L, x_U=x_U, idx=idx_dev,
+                            model=bounded_model, loss_func=loss_fn,
+                            unsafe=mask,
+                            split_max_bf_domains=cfg.split_max_bf_domains,
+                            split_loss=cfg.split_loss,
+                            split_batch_size=cfg.split_batch_size,
+                            batch_size=cfg.batch_size,
+                            bound_method=cfg.bound_method,
+                        )
+                        last_n_unsafe_split += n_split
+
             last_loss = loss.item()
             last_loss_v = loss_v.item()
             last_loss_e = loss_e.item()
             last_loss_rho = loss_rho_v.item()
             last_n_in = int(in_v.sum().item())
             last_n_safe = int(ret_ver["safe"][in_v].sum().item()) if in_v.any() else 0
+
+        # Realise queued splits before next epoch's data_loader is built.
+        # CT-BaB calls this in the for/else block; we use an unconditional
+        # call because pending_domains == 0 makes commit_split a no-op.
+        dataset.commit_split()
 
         scheduler.step()
 
@@ -378,12 +419,13 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
                   f"rho={last_loss_rho:.4f}  "
                   f"in_band(ver)={last_n_in}/{cfg.batch_size}  "
                   f"ver_safe={last_n_safe}/{max(last_n_in, 1)}  "
-                  f"pool={len(dataset)}")
+                  f"pool={len(dataset)}  split={last_n_unsafe_split}")
             writer.add_scalar("loss/total", last_loss, epoch)
             writer.add_scalar("loss/verified", last_loss_v, epoch)
             writer.add_scalar("loss/empirical", last_loss_e, epoch)
             writer.add_scalar("loss/rho", last_loss_rho, epoch)
             writer.add_scalar("metric/pool_size", len(dataset), epoch)
+            writer.add_scalar("metric/splits_per_epoch", last_n_unsafe_split, epoch)
             if last_n_in > 0:
                 writer.add_scalar(
                     "metric/ver_safe_ratio", last_n_safe / last_n_in, epoch,
