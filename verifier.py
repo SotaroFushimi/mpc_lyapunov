@@ -255,9 +255,16 @@ def build_models(cfg, device, emit_trajectory: bool = False):
     return policy, lyapunov, dynamics, wrapper
 
 
-def create_bounded_model(wrapper: CTBaB_Wrapper, state_dim: int,
+def create_bounded_model(wrapper: nn.Module, state_dim: int,
                          device: torch.device) -> BoundedModule:
-    """Wrap CTBaB_Wrapper with auto_LiRPA's BoundedModule."""
+    """Wrap a verification module with auto_LiRPA's BoundedModule.
+
+    Accepts both CTBaB_Wrapper (block mode) and RecedingU_Wrapper (Method 2').
+    Pins the lazily-initialized BoundSin lookup tables to ``device`` after
+    construction so the trig tangent-branch path does not mix CPU tables with
+    CUDA indices on the deeper receding graph (auto_LiRPA bug at
+    operators/trigonometric.py:302).
+    """
     dummy_input = torch.zeros(2, state_dim, device=device)
     bound_opts = {
         "conv_mode": "matrix",
@@ -268,6 +275,31 @@ def create_bounded_model(wrapper: CTBaB_Wrapper, state_dim: int,
         wrapper, (dummy_input,),
         bound_opts=bound_opts, device=device,
     )
+
+    # One-shot device pin for BoundSin's class-level tangent-branch tables.
+    # Tables init lazily on first BoundSin construction (during the trace
+    # above), then are class attrs forever -- if first init was on CPU and
+    # the run is CUDA, indexing them with CUDA tensors crashes. The receding
+    # wrapper's 4-step sin chain triggers the tangent path on small boxes.
+    try:
+        from auto_LiRPA.operators.trigonometric import BoundSin
+        for attr in ("xl_lower_tb", "xl_upper_tb", "xu_lower_tb", "xu_upper_tb"):
+            tbl = getattr(BoundSin, attr, None)
+            if tbl is None:
+                continue
+            # Tables are lists of tensors per the indexing pattern tbl[0][idx].
+            if isinstance(tbl, (list, tuple)):
+                setattr(BoundSin, attr,
+                        type(tbl)(t.to(device) if torch.is_tensor(t) else t
+                                  for t in tbl))
+            elif torch.is_tensor(tbl):
+                setattr(BoundSin, attr, tbl.to(device))
+    except Exception as e:
+        # Pinning is best-effort; if auto_LiRPA changes the table layout we
+        # don't want to block training. The original CUDA-mismatch crash
+        # surfaces immediately if pinning failed.
+        print(f"[verifier] BoundSin device-pin skipped: {e!r}", flush=True)
+
     return bounded_model
 
 

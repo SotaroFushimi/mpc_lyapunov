@@ -146,6 +146,13 @@ def train(cfg: Config, output_dir: str = "outputs"):
         ub_F = ub[:, 0]
         ub_V0 = ub[:, 1]
         inside_ver = ub_V0 <= cfg.rho
+        if mode == "receding":
+            # (P') only requires F<0 outside the eps-ball. Sub-regions whose
+            # entire upper bound on V already lies in [eps, rho] keep
+            # contributing; regions with ub_V0 <= eps are dropped because
+            # decrease isn't required there. ub_V0 > eps is conservative:
+            # it keeps any region that *might* contain a point with V>eps.
+            inside_ver = inside_ver & (ub_V0 > cfg.epsilon_inner)
         loss_ver = (F.relu(ub_F) * inside_ver.float()).mean()
 
         # --- 4) Rho loss ---

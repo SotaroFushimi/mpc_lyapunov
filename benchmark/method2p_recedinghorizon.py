@@ -106,6 +106,12 @@ def _load_checkpoint(device: str = "cuda"):
     state = torch.load(ckpt_path, map_location=device, weights_only=False)
     cfg = state["config"]
     cfg.device = device
+    # Force receding-mode wrapper even if checkpoint was saved by an older
+    # Config that lacked the `mode` / `epsilon_inner` fields, or by a
+    # block-mode run. This driver always exports under (P').
+    cfg.mode = "receding"
+    if not hasattr(cfg, "epsilon_inner"):
+        cfg.epsilon_inner = 0.05
     policy, lyap, dyn, wrap = build_models(cfg, torch.device(device))
     policy.load_state_dict(state["policy"])
     lyap.load_state_dict(state["lyapunov"])
