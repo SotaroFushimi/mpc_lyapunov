@@ -212,6 +212,35 @@ class RecedingU_Wrapper(nn.Module):
             states.append(current)
         return states
 
+    def compute_chunk_residuals(self, x: torch.Tensor) -> torch.Tensor:
+        """MPC-shifting consistency residuals between chunk1 and chunk2.
+
+        chunk1 = π(x_t)        = [a_0, a_1, ..., a_{m-1}]   (apply at t..t+m-1)
+        chunk2 = π(x_{t+1})    = [b_0, b_1, ..., b_{m-1}]   (apply at t+1..t+m)
+
+        At time t+k for k = 1..m-1, chunk1 plans a_k and chunk2 plans b_{k-1}.
+        For a perfectly receding-horizon-consistent policy these should match,
+        so the residual
+
+            r_k = a_k − b_{k-1}      (k = 1..m-1)
+
+        is a training-only regularizer. Verification semantics are untouched —
+        this method is NOT called during BoundedModule tracing.
+
+        Returns:
+            residuals: (B, (m-1) * action_dim)  stacked along the channel axis
+        """
+        u_flat_1 = self.policy(x)                              # (B, m*nu)
+        states1 = self._unroll_chunk(x, u_flat_1)
+        u_flat_2 = self.policy(states1[1])                     # (B, m*nu)
+        nu = self.action_dim
+        residuals = []
+        for k in range(1, self.horizon):                       # k = 1..m-1
+            a_k = u_flat_1[:, k * nu:(k + 1) * nu]
+            b_km1 = u_flat_2[:, (k - 1) * nu:k * nu]
+            residuals.append(a_k - b_km1)
+        return torch.cat(residuals, dim=-1)                    # (B, (m-1)*nu)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Chunk 1: single policy call on x_t
         u_flat_1 = self.policy(x)                              # (B, m*nu)

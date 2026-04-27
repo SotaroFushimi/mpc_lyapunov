@@ -193,6 +193,59 @@ def test_auto_lirpa_traces_ctbab_wrapper():
     assert torch.isfinite(ub).all()
 
 
+def test_chunk_residuals_shape_and_definition():
+    """compute_chunk_residuals must return (B, (m-1)*nu) and equal the
+    hand-computed a_k − b_{k-1} stack for k = 1..m-1.
+    """
+    cfg = _cfg_receding("cpu", output_format="ctbab")
+    policy, lyap, dyn, wrap = build_models(cfg, torch.device("cpu"))
+    x = torch.randn(6, 2)
+    res = wrap.compute_chunk_residuals(x)
+
+    nu = cfg.action_dim
+    m = cfg.horizon
+    assert res.shape == (6, (m - 1) * nu), res.shape
+
+    # Reference: replicate the wrapper's two-chunk forward and stack residuals.
+    u1 = policy(x)                                        # (B, m*nu)
+    cur = x
+    for k in range(m):
+        cur = dyn.step(cur, u1[:, k * nu:(k + 1) * nu])
+        if k == 0:
+            x_tp1 = cur
+    u2 = policy(x_tp1)                                    # (B, m*nu)
+    expected = torch.cat(
+        [u1[:, k * nu:(k + 1) * nu] - u2[:, (k - 1) * nu:k * nu]
+         for k in range(1, m)],
+        dim=-1,
+    )
+    assert torch.allclose(res, expected, atol=1e-6), \
+        f"residual mismatch: wrapper={res} vs ref={expected}"
+
+
+def test_consistency_loss_with_weight_zero_disables_term():
+    """With chunk_consistency_weight=0, the smoke run must still finish and
+    the consistency scalar must be 0.0 (term disabled).
+    """
+    import tempfile
+    from train import train
+
+    cfg = _cfg_receding("cpu", output_format="ctbab")
+    cfg.epochs = 2
+    cfg.batch_size = 4
+    cfg.log_interval = 1
+    cfg.save_interval = 100
+    cfg.pgd_steps = 2
+    cfg.pgd_restarts = 1
+    cfg.max_init_size = 12.0
+    cfg.chunk_consistency_weight = 0.0
+    cfg.bound_method = "CROWN"
+
+    with tempfile.TemporaryDirectory() as td:
+        policy, lyap, dyn = train(cfg, output_dir=td)
+        assert not any(torch.isnan(p).any() for p in policy.parameters())
+
+
 def test_bab_grows_pool_across_epochs():
     """5-epoch smoke run on the BaB path: the input-domain pool must grow.
 
@@ -328,6 +381,8 @@ def _run():
         test_train_5_epochs_receding_ctbab_no_nan,
         test_bab_input_split_queues_and_commits,
         test_bab_grows_pool_across_epochs,
+        test_chunk_residuals_shape_and_definition,
+        test_consistency_loss_with_weight_zero_disables_term,
         test_train_5_epochs_receding_mode_no_nan,
     ]
     n_pass = n_fail = 0

@@ -409,6 +409,25 @@ class RecedingHorizonULossV2(nn.Module):
             return self._get_rho_loss(y)
         raise ValueError(f"unknown loss_term={loss_term!r}")
 
+    def consistency_loss(self, residuals: torch.Tensor) -> torch.Tensor:
+        """MPC chunk-consistency regularizer (Task 6, training-only).
+
+        ``residuals`` shape: ``(B, (m-1)*action_dim)`` — the per-step action
+        disagreements between chunk1 (plan at x_t) and chunk2 (plan at
+        x_{t+1}) at the times where they overlap. See
+        ``RecedingU_Wrapper.compute_chunk_residuals`` for the exact
+        definition (r_k = a_k − b_{k-1}, k = 1..m-1).
+
+        Penalty is the mean squared residual across batch and channels —
+        smooth, scale-invariant under uniform action rescaling, and zero
+        iff the policy is perfectly self-consistent on the receding shift.
+
+        NOT a verification claim. Not bounded by CROWN. Plain training-time
+        regularization weighted by ``cfg.chunk_consistency_weight`` in the
+        receding+ctbab training path.
+        """
+        return residuals.pow(2).mean()
+
     def get_adv_loss(self, y: torch.Tensor) -> torch.Tensor:
         """Loss signal for the CT-BaB-style PGD attacker.
 

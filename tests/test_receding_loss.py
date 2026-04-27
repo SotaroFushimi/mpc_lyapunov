@@ -189,6 +189,35 @@ def test_v2_verified_drops_eps_ball_via_in_band_mask():
     assert out["loss"][0].item() == 0.0
 
 
+def test_v2_consistency_loss_zero_for_zero_residuals():
+    """consistency_loss(0) must be exactly 0 with no NaN/inf."""
+    loss = _v2()
+    res = torch.zeros(8, 2)                                   # B=8, (m-1)*nu=2
+    out = loss.consistency_loss(res)
+    assert out.item() == 0.0
+    assert torch.isfinite(out)
+
+
+def test_v2_consistency_loss_equals_mse():
+    """consistency_loss must be the mean of squared residuals."""
+    loss = _v2()
+    res = torch.tensor([[0.5, -1.0], [0.3, 0.0]])             # (2, 2)
+    out = loss.consistency_loss(res)
+    expected = (0.5**2 + (-1.0)**2 + 0.3**2 + 0.0**2) / 4
+    assert abs(out.item() - expected) < 1e-6
+
+
+def test_v2_consistency_loss_grad_flows():
+    """consistency_loss must produce gradients with respect to residuals."""
+    loss = _v2()
+    res = torch.tensor([[0.4, -0.2]], requires_grad=True)
+    out = loss.consistency_loss(res)
+    out.backward()
+    assert res.grad is not None
+    # d/d res_ij of mean(res^2) = 2 res_ij / N, N=2
+    assert torch.allclose(res.grad, res.detach() * 2 / 2, atol=1e-6)
+
+
 def _run():
     tests = [
         test_compute_U_matches_hand_formula,
@@ -201,6 +230,10 @@ def _run():
         test_v2_empirical_next_in_punishment,
         test_v2_verified_extracts_F_and_roi_correctly,
         test_v2_verified_drops_eps_ball_via_in_band_mask,
+        # V2 chunk-consistency (Task 6)
+        test_v2_consistency_loss_zero_for_zero_residuals,
+        test_v2_consistency_loss_equals_mse,
+        test_v2_consistency_loss_grad_flows,
     ]
     n_pass = 0
     n_fail = 0

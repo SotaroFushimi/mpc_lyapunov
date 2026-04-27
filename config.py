@@ -98,6 +98,13 @@ class Config:
     bab_split_start_epoch: int = 1     # epoch at which BaB splits begin
     bab_split_end_epoch: int = -1      # last epoch to split (-1 = no upper limit)
 
+    # ----- Task 6: chunk-consistency regularizer (receding+ctbab only) -----
+    # Penalizes MPC-shift mismatch r_k = a_k(x_t) − b_{k-1}(x_{t+1}) for
+    # k = 1..m-1 (m-1 residuals each of action_dim). Default 0.1 mirrors the
+    # F-violation scale on the small-torque pendulum so neither term dominates
+    # in early training. Set to 0.0 to disable.
+    chunk_consistency_weight: float = 0.1
+
     # Domain (state-space ROI for training/verification — CT-BaB
     # pendulum_small_torque.yaml: lower_limit=[-12,-12], upper_limit=[12,12])
     state_lower: List[float] = field(default_factory=lambda: [-12.0, -12.0])

@@ -317,6 +317,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
         )
 
         last_loss = last_loss_v = last_loss_e = last_loss_rho = 0.0
+        last_loss_cons = 0.0
         last_n_safe = last_n_in = 0
         last_n_unsafe_split = 0
         do_split = (
@@ -351,6 +352,13 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
             )                                                  # (B, restarts*adv_dim, out)
             ret_emp = loss_fn("empirical", y=out_adv)
 
+            # 4) Chunk-consistency regularizer (Task 6, training-only)
+            if cfg.chunk_consistency_weight > 0.0:
+                residuals = wrapper.compute_chunk_residuals(x_M)
+                loss_cons = loss_fn.consistency_loss(residuals)
+            else:
+                loss_cons = torch.tensor(0.0, device=device)
+
             # Aggregate
             in_v = ret_ver["inside"]
             in_e = ret_emp["inside"]
@@ -364,7 +372,8 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
 
             loss = (cfg.w_verified * loss_v
                     + cfg.w_empirical * loss_e
-                    + cfg.w_rho * cfg.rho_penalty * loss_rho_v)
+                    + cfg.w_rho * cfg.rho_penalty * loss_rho_v
+                    + cfg.chunk_consistency_weight * loss_cons)
 
             optimizer.zero_grad()
             loss.backward()
@@ -403,6 +412,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
             last_loss_v = loss_v.item()
             last_loss_e = loss_e.item()
             last_loss_rho = loss_rho_v.item()
+            last_loss_cons = loss_cons.item()
             last_n_in = int(in_v.sum().item())
             last_n_safe = int(ret_ver["safe"][in_v].sum().item()) if in_v.any() else 0
 
@@ -416,7 +426,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
         if epoch % cfg.log_interval == 0:
             print(f"[Epoch {epoch:4d}] loss={last_loss:.4f}  "
                   f"ver={last_loss_v:.4f}  emp={last_loss_e:.4f}  "
-                  f"rho={last_loss_rho:.4f}  "
+                  f"rho={last_loss_rho:.4f}  cons={last_loss_cons:.4f}  "
                   f"in_band(ver)={last_n_in}/{cfg.batch_size}  "
                   f"ver_safe={last_n_safe}/{max(last_n_in, 1)}  "
                   f"pool={len(dataset)}  split={last_n_unsafe_split}")
@@ -424,6 +434,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
             writer.add_scalar("loss/verified", last_loss_v, epoch)
             writer.add_scalar("loss/empirical", last_loss_e, epoch)
             writer.add_scalar("loss/rho", last_loss_rho, epoch)
+            writer.add_scalar("loss/consistency", last_loss_cons, epoch)
             writer.add_scalar("metric/pool_size", len(dataset), epoch)
             writer.add_scalar("metric/splits_per_epoch", last_n_unsafe_split, epoch)
             if last_n_in > 0:
