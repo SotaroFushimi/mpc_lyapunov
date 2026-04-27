@@ -131,19 +131,22 @@ def test_v2_rho_loss_penalizes_when_below_ratio():
     assert out["loss"].item() > 0.0
 
 
-def test_v2_empirical_band_mask_excludes_eps_and_outside():
-    """V <= eps and V > rho must both be excluded from the loss."""
+def test_v2_empirical_inside_rho_mask_excludes_outside_only():
+    """CT-BaB convention: empirical mask is V ≤ ρ. Eps-ball points are
+    KEPT (they contribute via the F decrease term, but in real training
+    the V network typically saturates them to zero gradient). Only V > ρ
+    rows are dropped from the loss.
+    """
     loss = _v2(eps=0.05, rho=1.0)
     # eps-ball / band / outside-rho rows; all with positive F (loss-relevant)
     V = torch.tensor([0.01, 0.5, 2.0])
     F_pos = torch.tensor([0.2, 0.2, 0.2])
     y = _make_y(V, F_pos)                                    # (3, 6)
     out = loss("empirical", y=y)
-    # Only the middle row contributes to loss; the others sum to 0.
     contributions = out["loss"]
-    assert contributions[0].item() == 0.0                    # eps-excluded
-    assert contributions[1].item() > 0.0                     # in-band
-    assert contributions[2].item() == 0.0                    # outside-rho
+    assert contributions[0].item() > 0.0                     # eps-ball: kept (CT-BaB)
+    assert contributions[1].item() > 0.0                     # in-band:  contributes
+    assert contributions[2].item() == 0.0                    # V > ρ:    dropped
 
 
 def test_v2_empirical_next_in_punishment():
@@ -194,7 +197,7 @@ def _run():
         # V2 (CT-BaB three-mode interface)
         test_v2_rho_loss_zero_when_ratio_met,
         test_v2_rho_loss_penalizes_when_below_ratio,
-        test_v2_empirical_band_mask_excludes_eps_and_outside,
+        test_v2_empirical_inside_rho_mask_excludes_outside_only,
         test_v2_empirical_next_in_punishment,
         test_v2_verified_extracts_F_and_roi_correctly,
         test_v2_verified_drops_eps_ball_via_in_band_mask,

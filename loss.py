@@ -235,11 +235,14 @@ class RecedingHorizonULossV2(nn.Module):
       ``"rho"``      : ``y`` is the wrapper output at uniform samples in a
                        ``rho_size * ROI`` box. Only the V column is consumed.
 
-    Eps-ball exclusion (per (P′)): F<0 is required only on
-    ``{x : ε < V(x) ≤ ρ}``. In verified mode we use the conservative
-    ``in_band = (V_lower > ε) & (V_lower ≤ ρ)`` so any box that might cross
-    the eps-ball is dropped from the certification loss — keeping the loss
-    safe without needing an extra V upper-bound CROWN pass.
+    Eps-ball exclusion is applied **only in the verified loss**: per (P′),
+    F<0 is not required on ``{V ≤ ε}``, so the verified mask
+    ``(V_lower > ε) & (V_lower ≤ ρ)`` conservatively drops boxes that
+    might intersect the eps-ball — without needing a second CROWN pass
+    for V's upper bound. Empirical and adversarial paths follow CT-BaB's
+    ``inside = V ≤ ρ`` convention; a few PGD adversaries falling inside
+    ε do no harm (they hit the next_in branch when ROI is satisfied,
+    contributing a near-zero ``rho - V`` term).
 
     The ``next_in`` punishment trick (CT-BaB ``LyapunovLoss._get_*_loss``
     line 121-122): if the ROI containment fails, replace the F penalty with
@@ -286,9 +289,21 @@ class RecedingHorizonULossV2(nn.Module):
         roi_vio = y[..., 2:]
         return V, F_raw, roi_vio
 
-    def _band_mask(self, V: torch.Tensor) -> torch.Tensor:
-        """Eps-ball-excluding sublevel mask: ε < V ≤ ρ."""
-        return (V > self.epsilon_inner) & (V <= self.rho)
+    def _inside_rho(self, V: torch.Tensor) -> torch.Tensor:
+        """CT-BaB-compatible sublevel mask used by empirical and adv losses:
+        ``V ≤ ρ``. Eps-ball points are kept (contribute negligibly via the
+        ``next_in`` branch when ROI is satisfied).
+        """
+        return V <= self.rho
+
+    def _band_eps_rho(self, V_lower: torch.Tensor) -> torch.Tensor:
+        """Verified-mode mask: ``ε < V_lower ≤ ρ``.
+
+        Conservative — drops any box whose V lower bound dips below ε,
+        because the box might intersect the eps-ball where (P′) does not
+        require F<0. Avoids a second (V upper-bound) CROWN pass.
+        """
+        return (V_lower > self.epsilon_inner) & (V_lower <= self.rho)
 
     # ----- mode entry points -------------------------------------------------
     def _get_rho_loss(self, y: torch.Tensor) -> dict:
@@ -308,9 +323,15 @@ class RecedingHorizonULossV2(nn.Module):
         if y.dim() == 2:
             y = y.unsqueeze(1)
         V, F_raw, roi_vio = self._split(y)                    # (..., M)
-        in_band = self._band_mask(V)                          # (B, M)
+        # CT-BaB convention: empirical loss masks by V ≤ ρ only. Eps-ball
+        # points are retained; with ROI satisfied they contribute zero via
+        # the next_in branch (rho - V capped against violation_V which is
+        # near zero for the saturating tanh-V around the equilibrium).
+        inside = self._inside_rho(V)                          # (B, M)
 
-        violation_next = roi_vio.sum(-1)                       # (B, M) — already >=0
+        # Defensive ReLU on roi_vio: wrapper output already clamps to ≥0,
+        # but kept here to mirror CT-BaB's _get_empirical_loss line 75.
+        violation_next = F.relu(roi_vio).sum(-1)              # (B, M)
         # F-decrease margin scaled by V (CT-BaB pattern)
         scale = V.clamp(min=1e-8, max=1.0)
         violation_V = F.relu(F_raw + self.margin * scale) / scale
@@ -322,14 +343,14 @@ class RecedingHorizonULossV2(nn.Module):
             torch.max(violation_V, self.rho - V),
         )
 
-        loss = (in_band.float() * (violation_V + violation_next)).sum(-1)  # (B,)
+        loss = (inside.float() * (violation_V + violation_next)).sum(-1)  # (B,)
         # Diagnostics
         violation_all = torch.cat([F_raw.unsqueeze(-1), roi_vio], dim=-1)  # (B, M, 1+2*x_dim)
         safe_violation = (violation_all <= 0).all(-1)                       # (B, M)
-        safe = (~in_band) | safe_violation                                  # (B, M)
+        safe = (~inside) | safe_violation                                   # (B, M)
         return {
             "loss": loss,
-            "inside": in_band.any(-1),
+            "inside": inside.any(-1),
             "safe": safe.all(-1),
             "safe_violation": safe_violation.all(-1),
         }
@@ -337,9 +358,10 @@ class RecedingHorizonULossV2(nn.Module):
     def _get_verified_loss(self, y: torch.Tensor, y_M: torch.Tensor,
                            normalize: bool = True) -> dict:
         V_lower, F_ub, roi_vio_ub = self._split(y)            # (B,)
-        # In verified mode, use lower-bound V; treat boxes whose V_lower is
-        # entirely below the eps-ball as "not in band" (safe drop).
-        in_band = self._band_mask(V_lower)                    # (B,)
+        # Verified mode: drop any box whose V_lower might dip into the
+        # eps-ball (where (P′) does not require F<0). Defended at the box
+        # level so we don't need a second CROWN pass for V's upper bound.
+        in_band = self._band_eps_rho(V_lower)                 # (B,)
 
         violation_next = F.relu(roi_vio_ub).sum(-1)           # (B,)
 
@@ -396,10 +418,9 @@ class RecedingHorizonULossV2(nn.Module):
         We diagonal-extract per-channel violations so each restart finds
         the worst case for *its own* output column independently.
 
-        Eps-band mask (receding-U specialisation): outside the band
-        ``ε < V ≤ ρ`` we replace the violation with ``ρ - V`` so PGD
-        actively pushes those points to satisfy V > ρ rather than chasing
-        a numerically negligible F penalty.
+        Mask: ``V ≤ ρ`` (CT-BaB-compatible). Eps-ball points are kept in
+        the attack so PGD can find adversaries near the band boundary; the
+        eps exclusion is applied later in ``_get_verified_loss``.
         """
         lyapunov_x = -y[:, 0]                                # (B*adv_dim,)
         violation = y[:, 1:]                                 # (B*adv_dim, adv_dim)
@@ -409,9 +430,9 @@ class RecedingHorizonULossV2(nn.Module):
         violation = violation.view(batch_size, self.adv_dim, self.adv_dim)
         violation = torch.diagonal(violation, dim1=1, dim2=2)  # (B, adv_dim)
 
-        in_band = (lyapunov_x > self.epsilon_inner) & (lyapunov_x <= self.rho)
+        inside = lyapunov_x <= self.rho
         loss_adv = torch.where(
-            in_band,
+            inside,
             violation + self.margin,
             self.rho - lyapunov_x,
         ).view(-1)
