@@ -90,11 +90,38 @@ def test_auto_lirpa_traces_wrapper():
     assert torch.isfinite(ub).all()
 
 
+def test_train_5_epochs_receding_mode_no_nan():
+    """Smoke: 5 epochs of receding-mode training must finish without NaN.
+
+    Forced to CPU. Auto_LiRPA's BoundSin.xl_lower_tb is loaded on CPU and the
+    receding graph's 4-step longest path produces tighter sin input bounds
+    that hit the trig tangent-branch table-lookup; on CUDA this triggers a
+    pre-existing device-mismatch bug. The 8500-epoch real run will tackle
+    that bug at the driver level (see PLAN_RECEDING_U.md note in Task 4).
+    """
+    import tempfile
+    from train import train
+
+    cfg = _cfg_receding("cpu")
+    cfg.epochs = 5
+    cfg.batch_size = 32
+    cfg.log_interval = 1
+    cfg.save_interval = 100   # don't checkpoint in smoke
+    cfg.pgd_steps = 5
+    cfg.pgd_restarts = 1
+
+    with tempfile.TemporaryDirectory() as td:
+        policy, lyap, dyn = train(cfg, output_dir=td)
+        assert not any(torch.isnan(p).any() for p in policy.parameters())
+        assert not any(torch.isnan(p).any() for p in lyap.parameters())
+
+
 def _run():
     tests = [
         test_forward_returns_F_and_V0,
         test_forward_F_matches_hand_computation,
         test_auto_lirpa_traces_wrapper,
+        test_train_5_epochs_receding_mode_no_nan,
     ]
     n_pass = n_fail = 0
     for t in tests:

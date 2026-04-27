@@ -41,14 +41,31 @@ def sample_subdomains(cfg: Config, batch_size: int, device: torch.device,
 
 
 def compute_empirical_loss(policy, lyapunov, dynamics, loss_fn, x, cfg):
-    """Compute empirical multi-step decrease loss on given states."""
-    u_flat = policy(x)
-    traj = rollout(dynamics, x, u_flat,
-                   action_dim=cfg.action_dim, horizon=cfg.horizon)
-    # Evaluate V at each trajectory point (list of tensors, no stack)
-    V_list = [lyapunov(xk) for xk in traj]
-    V_traj = torch.stack(V_list, dim=1)  # (batch, m+1, 1) — OK here, not in verifier
-    return loss_fn.empirical_loss(V_traj), V_list[0]
+    """Compute empirical Lyapunov-decrease loss on given states.
+
+    Returns (loss_dict, V_0). Dispatches on cfg.mode:
+      "block":     single chunk -> MultiStepLyapunovLoss.empirical_loss
+      "receding":  two chunks   -> RecedingHorizonULoss.empirical_loss
+    """
+    mode = getattr(cfg, "mode", "block")
+    u_flat_1 = policy(x)
+    traj1 = rollout(dynamics, x, u_flat_1,
+                    action_dim=cfg.action_dim, horizon=cfg.horizon)
+    V_chunk1 = torch.stack([lyapunov(xk) for xk in traj1], dim=1)  # (B, m+1, 1)
+
+    if mode == "block":
+        ret = loss_fn.empirical_loss(V_chunk1)
+        return ret, V_chunk1[:, 0, :]
+    elif mode == "receding":
+        x_tp1 = traj1[1]
+        u_flat_2 = policy(x_tp1)
+        traj2 = rollout(dynamics, x_tp1, u_flat_2,
+                        action_dim=cfg.action_dim, horizon=cfg.horizon)
+        V_chunk2 = torch.stack([lyapunov(xk) for xk in traj2], dim=1)
+        ret = loss_fn.empirical_loss(V_chunk1, V_chunk2)
+        return ret, V_chunk1[:, 0, :]
+    else:
+        raise ValueError(f"unknown cfg.mode={mode!r}")
 
 
 def train(cfg: Config, output_dir: str = "outputs"):
@@ -62,8 +79,25 @@ def train(cfg: Config, output_dir: str = "outputs"):
     # BoundedModule for verification
     bounded_model = create_bounded_model(wrapper, cfg.state_dim, device)
 
-    # Loss & optimizer
-    loss_fn = MultiStepLyapunovLoss(gamma=cfg.gamma, kappa=cfg.kappa, rho=cfg.rho)
+    # Loss & optimizer (dispatched on cfg.mode)
+    mode = getattr(cfg, "mode", "block")
+    if mode == "block":
+        loss_fn = MultiStepLyapunovLoss(
+            gamma=cfg.gamma, kappa=cfg.kappa, rho=cfg.rho,
+            sigma_weights=getattr(cfg, "sigma_weights", None),
+            alpha=getattr(cfg, "alpha", 0.02),
+        )
+    elif mode == "receding":
+        from loss import RecedingHorizonULoss
+        sigma = getattr(cfg, "sigma_weights", None)
+        if sigma is None:
+            raise ValueError("mode='receding' requires cfg.sigma_weights")
+        loss_fn = RecedingHorizonULoss(
+            sigma_weights=sigma, kappa=cfg.kappa, rho=cfg.rho,
+            epsilon_inner=getattr(cfg, "epsilon_inner", 0.05),
+        )
+    else:
+        raise ValueError(f"unknown cfg.mode={mode!r}")
     params = list(policy.parameters()) + list(lyapunov.parameters())
     optimizer = torch.optim.Adam(params, lr=cfg.lr)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
@@ -73,8 +107,19 @@ def train(cfg: Config, output_dir: str = "outputs"):
     os.makedirs(log_dir, exist_ok=True)
     writer = SummaryWriter(log_dir)
 
-    print(f"Training for {cfg.epochs} epochs, horizon={cfg.horizon}, "
-          f"gamma={cfg.gamma}, kappa={cfg.kappa}")
+    if mode == "receding":
+        print(f"Training (receding-U) for {cfg.epochs} epochs, "
+              f"horizon={cfg.horizon}, "
+              f"sigma_weights={list(cfg.sigma_weights)}, kappa={cfg.kappa}, "
+              f"epsilon_inner={cfg.epsilon_inner}")
+    elif getattr(cfg, "sigma_weights", None) is not None:
+        print(f"Training (block σ) for {cfg.epochs} epochs, "
+              f"horizon={cfg.horizon}, "
+              f"sigma_weights={list(cfg.sigma_weights)}, alpha={cfg.alpha}")
+    else:
+        print(f"Training (block γ) for {cfg.epochs} epochs, "
+              f"horizon={cfg.horizon}, "
+              f"gamma={cfg.gamma}, kappa={cfg.kappa}")
 
     for epoch in range(1, cfg.epochs + 1):
         wrapper.train()
@@ -119,7 +164,11 @@ def train(cfg: Config, output_dir: str = "outputs"):
 
         # --- Logging ---
         if epoch % cfg.log_interval == 0:
-            n_inside = ret_emp["inside"].sum().item()
+            # In receding mode, the dict has 'mask' (V in (eps, rho]); in block
+            # mode, 'inside' (V <= rho). Both keys exist in receding mode -- 'mask'
+            # is the certifying-band count which is the more informative number.
+            inside_key = "mask" if "mask" in ret_emp else "inside"
+            n_inside = int(ret_emp[inside_key].sum().item())
             n_verified_safe = (ub_F[inside_ver] < 0).sum().item() if inside_ver.any() else 0
             n_inside_ver = inside_ver.sum().item()
 
