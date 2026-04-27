@@ -319,7 +319,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
         last_loss = last_loss_v = last_loss_e = last_loss_rho = 0.0
         last_loss_cons = 0.0
         last_n_safe = last_n_in = 0
-        last_n_unsafe_split = 0
+        epoch_n_unsafe_split = 0
         do_split = (
             epoch >= cfg.bab_split_start_epoch
             and (cfg.bab_split_end_epoch < 0
@@ -393,7 +393,14 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
                     n_split = min(int(unsafe.sum().item()), cap)
                     if n_split > 0:
                         idx_dev = idx_cpu.to(device)
-                        unsafe_pos = unsafe.nonzero(as_tuple=True)[0][:n_split]
+                        # Worst-N pick under cap saturation: rank unsafe rows
+                        # by ret_ver["loss"] (= violation_V + violation_next
+                        # for in-band rows) descending so the largest
+                        # violations split first.
+                        unsafe_idx = unsafe.nonzero(as_tuple=True)[0]
+                        scores = ret_ver["loss"][unsafe_idx]
+                        order = torch.argsort(scores, descending=True)
+                        unsafe_pos = unsafe_idx[order[:n_split]]
                         mask = torch.zeros_like(unsafe)
                         mask[unsafe_pos] = True
                         input_split(
@@ -406,7 +413,7 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
                             batch_size=cfg.batch_size,
                             bound_method=cfg.bound_method,
                         )
-                        last_n_unsafe_split += n_split
+                        epoch_n_unsafe_split += n_split
 
             last_loss = loss.item()
             last_loss_v = loss_v.item()
@@ -429,14 +436,14 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
                   f"rho={last_loss_rho:.4f}  cons={last_loss_cons:.4f}  "
                   f"in_band(ver)={last_n_in}/{cfg.batch_size}  "
                   f"ver_safe={last_n_safe}/{max(last_n_in, 1)}  "
-                  f"pool={len(dataset)}  split={last_n_unsafe_split}")
+                  f"pool={len(dataset)}  split={epoch_n_unsafe_split}")
             writer.add_scalar("loss/total", last_loss, epoch)
             writer.add_scalar("loss/verified", last_loss_v, epoch)
             writer.add_scalar("loss/empirical", last_loss_e, epoch)
             writer.add_scalar("loss/rho", last_loss_rho, epoch)
             writer.add_scalar("loss/consistency", last_loss_cons, epoch)
             writer.add_scalar("metric/pool_size", len(dataset), epoch)
-            writer.add_scalar("metric/splits_per_epoch", last_n_unsafe_split, epoch)
+            writer.add_scalar("metric/splits_per_epoch", epoch_n_unsafe_split, epoch)
             if last_n_in > 0:
                 writer.add_scalar(
                     "metric/ver_safe_ratio", last_n_safe / last_n_in, epoch,

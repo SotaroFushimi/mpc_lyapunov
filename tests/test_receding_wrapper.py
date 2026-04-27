@@ -246,11 +246,14 @@ def test_consistency_loss_with_weight_zero_disables_term():
         assert not any(torch.isnan(p).any() for p in policy.parameters())
 
 
-def test_bab_grows_pool_across_epochs():
-    """5-epoch smoke run on the BaB path: the input-domain pool must grow.
+def test_bab_path_no_nan_with_split_enabled():
+    """Smoke: 3-epoch run on the BaB path with do_split=True every epoch.
 
-    Config tuned so unsafe rows are guaranteed (untrained policy + small
-    initial pool means most boxes fail the F<0 check).
+    With this config (max_init_size=12 → 4 huge ROI boxes) every initial
+    box has V_lower < ε, so the eps-band mask drops every row → 0 in-band →
+    no actual splits fire. The test exercises the do_split branch and
+    epoch-end commit_split call without NaN; the queue+commit mechanics
+    are covered separately by test_bab_input_split_queues_and_commits.
     """
     import tempfile, os
     import torch as _t
@@ -271,17 +274,6 @@ def test_bab_grows_pool_across_epochs():
 
     with tempfile.TemporaryDirectory() as td:
         train(cfg, output_dir=td)
-        # The final_model.pt config snapshot lets us re-load and inspect
-        # the dataset implicitly via a fresh prepare_dataset, but the
-        # observable contract here is wall-clock log emission. We verify
-        # the dataset growth by re-instantiating and checking len after
-        # one more BaB pass would NOT add anything (we cannot snapshot
-        # the in-memory dataset). Instead inspect via a direct call:
-        # rerun internal _train_receding_bab on a 1-epoch loop and confirm
-        # pool grew from initial 4. Simpler: check a checkpoint file
-        # was saved for at least 1 epoch — split must have happened or
-        # the path was a no-op.
-        # (Smoke level): assert no NaN in the final model.
         ckpt = _t.load(os.path.join(td, "final_model.pt"), weights_only=False)
         assert not any(_t.isnan(p).any() for p in ckpt["policy"].values())
         assert not any(_t.isnan(p).any() for p in ckpt["lyapunov"].values())
@@ -380,7 +372,7 @@ def _run():
         test_auto_lirpa_traces_ctbab_wrapper,
         test_train_5_epochs_receding_ctbab_no_nan,
         test_bab_input_split_queues_and_commits,
-        test_bab_grows_pool_across_epochs,
+        test_bab_path_no_nan_with_split_enabled,
         test_chunk_residuals_shape_and_definition,
         test_consistency_loss_with_weight_zero_disables_term,
         test_train_5_epochs_receding_mode_no_nan,
