@@ -69,6 +69,27 @@ def compute_empirical_loss(policy, lyapunov, dynamics, loss_fn, x, cfg):
 
 
 def train(cfg: Config, output_dir: str = "outputs"):
+    """Top-level training entry. Dispatches between three paths:
+
+    * mode='block'                                     -> _train_legacy (block γ/σ)
+    * mode='receding', wrapper_output_format='compact' -> _train_legacy
+                                                         (V1 receding-U)
+    * mode='receding', wrapper_output_format='ctbab'   -> _train_receding_bab
+                                                         (V2 + CT-BaB-style
+                                                          verified loss /
+                                                          rho_loss / PGD;
+                                                          BaB hooks land in
+                                                          Task 5)
+
+    Returning ``(policy, lyapunov, dynamics)`` is preserved for both paths.
+    """
+    fmt = getattr(cfg, "wrapper_output_format", "compact")
+    if cfg.mode == "receding" and fmt == "ctbab":
+        return _train_receding_bab(cfg, output_dir)
+    return _train_legacy(cfg, output_dir)
+
+
+def _train_legacy(cfg: Config, output_dir: str = "outputs"):
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
     print(f"Output directory: {output_dir}")
@@ -214,6 +235,180 @@ def train(cfg: Config, output_dir: str = "outputs"):
         "config": cfg,
     }, os.path.join(output_dir, "final_model.pt"))
 
+    return policy, lyapunov, dynamics
+
+
+def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
+    """Receding-U with CT-BaB-style verified loss + PGD attacker.
+
+    Pipeline per training step (mirrors ``CT-BaB/train.py:train_step``):
+
+      1. rho_loss on uniform samples in ``rho_size * ROI``
+      2. Verified loss: BoundedTensor at box midpoint -> CROWN ub
+      3. Empirical loss: PGD adversaries inside (x_L, x_U)
+      4. total = w_v * verified.mean + w_e * empirical.mean + w_rho * rho
+
+    The dataset is the InputDomainDataset pool tessellated over the ROI.
+    Task 4 keeps the pool **static** (initial tessellation only); Task 5
+    will add the input_split call after each epoch to refine unsafe sub-
+    boxes.
+    """
+    from auto_LiRPA import BoundedTensor, PerturbationLpNorm
+
+    from loss import RecedingHorizonULossV2
+    from dataset import prepare_dataset, get_data_loader
+    from bound_utils import get_bounds
+    from attack import PGD
+
+    device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
+    print(f"[receding-bab] device={device}, output_dir={output_dir}")
+
+    # --- models ---
+    policy, lyapunov, dynamics, wrapper = build_models(cfg, device)
+    bounded_model = create_bounded_model(wrapper, cfg.state_dim, device)
+
+    # --- loss & PGD ---
+    loss_fn = RecedingHorizonULossV2(
+        valid_lower=cfg.state_lower, valid_upper=cfg.state_upper,
+        rho=cfg.rho, rho_size=cfg.rho_size, rho_ratio=cfg.rho_ratio,
+        margin=cfg.margin, epsilon_inner=cfg.epsilon_inner,
+        kappa=cfg.kappa, x_dim=cfg.state_dim,
+    ).to(device)
+    pgd = PGD(
+        model=wrapper, loss_func=loss_fn,
+        alpha=cfg.pgd_alpha,
+        restarts=cfg.pgd_restarts, steps=cfg.pgd_steps,
+    )
+
+    # --- dataset (input-box pool over the ROI) ---
+    dataset = prepare_dataset(
+        lower_limit=cfg.state_lower, upper_limit=cfg.state_upper,
+        hole_size=cfg.hole_size, max_init_size=cfg.max_init_size,
+    )
+
+    # --- optimizer / scheduler ---
+    params = list(policy.parameters()) + list(lyapunov.parameters())
+    optimizer = torch.optim.Adam(params, lr=cfg.lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(cfg.epochs, 1),
+    )
+
+    # --- ROI sampling helpers (rho_loss uniform box) ---
+    state_lo = torch.as_tensor(cfg.state_lower, dtype=torch.float32, device=device)
+    state_hi = torch.as_tensor(cfg.state_upper, dtype=torch.float32, device=device)
+    box_center = (state_hi + state_lo) / 2
+    box_radius = (state_hi - state_lo) / 2
+
+    # --- logging ---
+    log_dir = os.path.join(output_dir, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir)
+
+    print(f"[receding-bab] dataset size={len(dataset)}, "
+          f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, "
+          f"sigma={list(cfg.sigma_weights)}, kappa={cfg.kappa}, "
+          f"eps={cfg.epsilon_inner}, rho={cfg.rho}")
+
+    step = 0
+    for epoch in range(1, cfg.epochs + 1):
+        loader = get_data_loader(
+            dataset, batch_size=cfg.batch_size, shuffle=True, num_workers=0,
+        )
+
+        last_loss = last_loss_v = last_loss_e = last_loss_rho = 0.0
+        last_n_safe = last_n_in = 0
+        for x_L_cpu, x_U_cpu, _idx in loader:
+            step += 1
+            x_L = x_L_cpu.to(device)
+            x_U = x_U_cpu.to(device)
+
+            # 1) rho_loss on uniform samples
+            x_rho = ((torch.rand(cfg.batch_size, cfg.state_dim, device=device)
+                      * 2 - 1) * cfg.rho_size * box_radius + box_center)
+            out_rho = wrapper(x_rho)
+            ret_rho = loss_fn("rho", y=out_rho)
+
+            # 2) Verified loss on (x_L, x_U)
+            x_M = (x_L + x_U) / 2
+            x_ptb = BoundedTensor(x_M, PerturbationLpNorm(x_L=x_L, x_U=x_U))
+            output_M = bounded_model(x_ptb)
+            ub = get_bounds(bounded_model, bound_method=cfg.bound_method)
+            ret_ver = loss_fn("verified", y=ub, y_M=output_M)
+
+            # 3) Empirical loss on PGD adversaries
+            x_adv = pgd.attack(x_L, x_U)
+            out_adv = wrapper(x_adv)
+            out_adv = out_adv.view(
+                x_L.shape[0], -1, out_adv.shape[-1],
+            )                                                  # (B, restarts*adv_dim, out)
+            ret_emp = loss_fn("empirical", y=out_adv)
+
+            # Aggregate
+            in_v = ret_ver["inside"]
+            in_e = ret_emp["inside"]
+            loss_v = (ret_ver["loss"][in_v].mean()
+                      if in_v.any() else
+                      torch.tensor(0.0, device=device))
+            loss_e = (ret_emp["loss"][in_e].mean()
+                      if in_e.any() else
+                      torch.tensor(0.0, device=device))
+            loss_rho_v = ret_rho["loss"]
+
+            loss = (cfg.w_verified * loss_v
+                    + cfg.w_empirical * loss_e
+                    + cfg.w_rho * cfg.rho_penalty * loss_rho_v)
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+            optimizer.step()
+
+            last_loss = loss.item()
+            last_loss_v = loss_v.item()
+            last_loss_e = loss_e.item()
+            last_loss_rho = loss_rho_v.item()
+            last_n_in = int(in_v.sum().item())
+            last_n_safe = int(ret_ver["safe"][in_v].sum().item()) if in_v.any() else 0
+
+        scheduler.step()
+
+        if epoch % cfg.log_interval == 0:
+            print(f"[Epoch {epoch:4d}] loss={last_loss:.4f}  "
+                  f"ver={last_loss_v:.4f}  emp={last_loss_e:.4f}  "
+                  f"rho={last_loss_rho:.4f}  "
+                  f"in_band(ver)={last_n_in}/{cfg.batch_size}  "
+                  f"ver_safe={last_n_safe}/{max(last_n_in, 1)}  "
+                  f"pool={len(dataset)}")
+            writer.add_scalar("loss/total", last_loss, epoch)
+            writer.add_scalar("loss/verified", last_loss_v, epoch)
+            writer.add_scalar("loss/empirical", last_loss_e, epoch)
+            writer.add_scalar("loss/rho", last_loss_rho, epoch)
+            writer.add_scalar("metric/pool_size", len(dataset), epoch)
+            if last_n_in > 0:
+                writer.add_scalar(
+                    "metric/ver_safe_ratio", last_n_safe / last_n_in, epoch,
+                )
+
+        if epoch % cfg.save_interval == 0:
+            ckpt_dir = os.path.join(output_dir, "checkpoints")
+            os.makedirs(ckpt_dir, exist_ok=True)
+            torch.save({
+                "epoch": epoch, "step": step,
+                "policy": policy.state_dict(),
+                "lyapunov": lyapunov.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "config": cfg,
+            }, os.path.join(ckpt_dir, f"ckpt_epoch{epoch}.pt"))
+
+    writer.close()
+    os.makedirs(output_dir, exist_ok=True)
+    torch.save({
+        "policy": policy.state_dict(),
+        "lyapunov": lyapunov.state_dict(),
+        "config": cfg,
+    }, os.path.join(output_dir, "final_model.pt"))
+    print(f"[receding-bab] done; final model -> "
+          f"{os.path.join(output_dir, 'final_model.pt')}")
     return policy, lyapunov, dynamics
 
 

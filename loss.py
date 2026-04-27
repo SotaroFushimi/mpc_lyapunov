@@ -250,7 +250,7 @@ class RecedingHorizonULossV2(nn.Module):
     def __init__(self, valid_lower, valid_upper, rho: float = 1.0,
                  rho_size: float = 1.0, rho_ratio: float = 0.8,
                  margin: float = 1e-4, epsilon_inner: float = 0.05,
-                 kappa: float = 0.001):
+                 kappa: float = 0.001, x_dim: int = 2):
         super().__init__()
         self.register_buffer(
             "valid_lower",
@@ -266,6 +266,10 @@ class RecedingHorizonULossV2(nn.Module):
         self.margin = margin
         self.epsilon_inner = epsilon_inner
         self.kappa = kappa
+        # Number of violation channels in the ctbab output (= number of
+        # adversarial restart axes the PGD attacker uses, one per channel).
+        # K=1 layout: F (1) + ROI lower (x_dim) + ROI upper (x_dim).
+        self.adv_dim = 1 + 2 * x_dim
 
     # ----- internal helpers --------------------------------------------------
     def _split(self, y: torch.Tensor):
@@ -382,3 +386,33 @@ class RecedingHorizonULossV2(nn.Module):
         if loss_term == "rho":
             return self._get_rho_loss(y)
         raise ValueError(f"unknown loss_term={loss_term!r}")
+
+    def get_adv_loss(self, y: torch.Tensor) -> torch.Tensor:
+        """Loss signal for the CT-BaB-style PGD attacker.
+
+        ``y`` arrives shaped ``(batch_size * adv_dim, output_dim)``: the
+        attacker stacks ``adv_dim`` adversarial restarts per row, one per
+        violation channel (F, ROI-lower-i, ROI-upper-i for the K=1 layout).
+        We diagonal-extract per-channel violations so each restart finds
+        the worst case for *its own* output column independently.
+
+        Eps-band mask (receding-U specialisation): outside the band
+        ``ε < V ≤ ρ`` we replace the violation with ``ρ - V`` so PGD
+        actively pushes those points to satisfy V > ρ rather than chasing
+        a numerically negligible F penalty.
+        """
+        lyapunov_x = -y[:, 0]                                # (B*adv_dim,)
+        violation = y[:, 1:]                                 # (B*adv_dim, adv_dim)
+
+        batch_size = y.shape[0] // self.adv_dim
+        lyapunov_x = lyapunov_x.view(batch_size, self.adv_dim)
+        violation = violation.view(batch_size, self.adv_dim, self.adv_dim)
+        violation = torch.diagonal(violation, dim1=1, dim2=2)  # (B, adv_dim)
+
+        in_band = (lyapunov_x > self.epsilon_inner) & (lyapunov_x <= self.rho)
+        loss_adv = torch.where(
+            in_band,
+            violation + self.margin,
+            self.rho - lyapunov_x,
+        ).view(-1)
+        return loss_adv

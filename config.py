@@ -77,6 +77,24 @@ class Config:
     #              ported LyapunovLoss + training-time BaB.
     wrapper_output_format: str = "compact"
 
+    # ----- BaB / CT-BaB-style training knobs (active when mode="receding"
+    #       and wrapper_output_format="ctbab"). See PLAN_RECEDING_U_BAB
+    #       §2.2.7. Defaults mirror CT-BaB's pendulum_small_torque config
+    #       except where noted.
+    max_init_size: float = 0.5         # initial box width per axis (24/0.5=48 -> 2304 boxes)
+    hole_size: float = 0.0             # symmetric eps-ball hole around origin (fraction of ROI)
+    rho_size: float = 1.0              # uniform-sampling box radius (multiple of ROI half-width) for rho_loss
+    rho_ratio: float = 0.8             # required fraction of rho samples with V<=rho
+    rho_penalty: float = 1.0           # extra weight on rho_loss inside the BaB path (combined with w_rho)
+    margin: float = 1e-4               # F-decrease soft margin
+    pgd_alpha: float = 0.1             # PGD step as fraction of box half-width
+    # BaB splitter knobs (used by Task 5 input_split):
+    split_max_bf_domains: int = 256
+    split_loss: str = "loss"           # 'loss' or 'violation'
+    split_batch_size: Optional[int] = None
+    unsafe_threshold: float = 0.0      # mark a domain unsafe if max viol > this
+    bab_split_interval: int = 1        # epochs between BaB split passes (Task 5)
+
     # Domain (state-space ROI for training/verification — CT-BaB
     # pendulum_small_torque.yaml: lower_limit=[-12,-12], upper_limit=[12,12])
     state_lower: List[float] = field(default_factory=lambda: [-12.0, -12.0])

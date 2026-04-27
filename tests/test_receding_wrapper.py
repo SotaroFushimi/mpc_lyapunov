@@ -193,6 +193,33 @@ def test_auto_lirpa_traces_ctbab_wrapper():
     assert torch.isfinite(ub).all()
 
 
+def test_train_5_epochs_receding_ctbab_no_nan():
+    """5-epoch smoke run on the receding+ctbab BaB-style training path.
+
+    Forces small cfg overrides so the test runs in <60s on CPU:
+      - max_init_size=12 -> 4 initial boxes (the "axis straddles 0" rule
+        still bumps to even, giving 2x2=4 boxes for a [-12,12]^2 ROI)
+      - batch_size=4, pgd_steps=3, pgd_restarts=1
+    """
+    import tempfile
+    from train import train
+
+    cfg = _cfg_receding("cpu", output_format="ctbab")
+    cfg.epochs = 5
+    cfg.batch_size = 4
+    cfg.log_interval = 1
+    cfg.save_interval = 100
+    cfg.pgd_steps = 3
+    cfg.pgd_restarts = 1
+    cfg.max_init_size = 12.0                                   # 4 boxes total
+    cfg.bound_method = "CROWN"
+
+    with tempfile.TemporaryDirectory() as td:
+        policy, lyap, dyn = train(cfg, output_dir=td)
+        assert not any(torch.isnan(p).any() for p in policy.parameters())
+        assert not any(torch.isnan(p).any() for p in lyap.parameters())
+
+
 def test_train_5_epochs_receding_mode_no_nan():
     """Smoke: 5 epochs of receding-mode training must finish without NaN.
 
@@ -228,6 +255,7 @@ def _run():
         test_forward_ctbab_roi_violations_K1,
         test_compact_and_ctbab_F_agree,
         test_auto_lirpa_traces_ctbab_wrapper,
+        test_train_5_epochs_receding_ctbab_no_nan,
         test_train_5_epochs_receding_mode_no_nan,
     ]
     n_pass = n_fail = 0
