@@ -23,6 +23,7 @@ RESEARCH_DIR = MPC_LYAPUNOV_DIR.parent
 AUTO_LIRPA_DIR = RESEARCH_DIR / "alpha-beta-CROWN" / "auto_LiRPA"
 
 DEFAULT_RUN_DIR = MPC_LYAPUNOV_DIR / "benchmark" / "runs" / "method2p_recedingU"
+DEFAULT_BAB_RUN_DIR = MPC_LYAPUNOV_DIR / "benchmark" / "runs" / "method2p_bab"
 RUN_DIR = DEFAULT_RUN_DIR
 
 
@@ -40,7 +41,9 @@ def _ensure_pythonpath() -> None:
 
 
 def _build_cfg(horizon: int, epochs: int, device: str,
-               sigma_weights, kappa: float, epsilon_inner: float):
+               sigma_weights, kappa: float, epsilon_inner: float,
+               bab: bool = False,
+               chunk_consistency_weight: float = 0.1):
     _ensure_pythonpath()
     from config import Config
     from benchmark.pendulum_params import PARAMS
@@ -53,6 +56,17 @@ def _build_cfg(horizon: int, epochs: int, device: str,
     cfg.sigma_weights = list(sigma_weights)
     cfg.kappa = kappa
     cfg.epsilon_inner = epsilon_inner
+
+    # When --bab is set, switch to the CT-BaB-style training pipeline:
+    # ctbab wrapper output (K=1 ROI columns), training-time input_split,
+    # PGD adversaries, chunk-consistency regularizer. The "no-BaB" path
+    # (default) keeps the original receding-U random-sampling trainer.
+    if bab:
+        cfg.wrapper_output_format = "ctbab"
+        cfg.chunk_consistency_weight = chunk_consistency_weight
+    else:
+        cfg.wrapper_output_format = "compact"
+        cfg.chunk_consistency_weight = 0.0
 
     cfg.mass = PARAMS.mass
     cfg.length = PARAMS.length
@@ -78,13 +92,17 @@ def train(horizon: int, epochs: int, device: str = "cuda",
           run_dir: Path = DEFAULT_RUN_DIR,
           sigma_weights=(0.3, 1.5, 1.2),
           kappa: float = 0.001,
-          epsilon_inner: float = 0.05) -> None:
+          epsilon_inner: float = 0.05,
+          bab: bool = False,
+          chunk_consistency_weight: float = 0.1) -> None:
     global RUN_DIR
     RUN_DIR = run_dir
     _ensure_pythonpath()
     cfg = _build_cfg(horizon=horizon, epochs=epochs, device=device,
                      sigma_weights=sigma_weights, kappa=kappa,
-                     epsilon_inner=epsilon_inner)
+                     epsilon_inner=epsilon_inner,
+                     bab=bab,
+                     chunk_consistency_weight=chunk_consistency_weight)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     from train import train as _train
     _train(cfg, output_dir=str(RUN_DIR))
@@ -112,6 +130,11 @@ def _load_checkpoint(device: str = "cuda"):
     cfg.mode = "receding"
     if not hasattr(cfg, "epsilon_inner"):
         cfg.epsilon_inner = 0.05
+    # Force compact wrapper output for export. Both ctbab-trained and
+    # compact-trained checkpoints share the same underlying policy + lyap
+    # networks; only the wrapper's output layout differs. The 2-col
+    # compact form `[F_val, V_0]` is what export_roa_grid expects.
+    cfg.wrapper_output_format = "compact"
     policy, lyap, dyn, wrap = build_models(cfg, torch.device(device))
     policy.load_state_dict(state["policy"])
     lyap.load_state_dict(state["lyapunov"])
@@ -198,21 +221,36 @@ def main() -> None:
     p.add_argument("--resolution", type=int, default=200)
     p.add_argument("--skip_train", action="store_true")
     p.add_argument("--export_only", action="store_true")
-    p.add_argument("--run_dir", type=str, default=str(DEFAULT_RUN_DIR))
+    p.add_argument("--run_dir", type=str, default=None,
+                   help="output directory (defaults: runs/method2p_recedingU "
+                        "for the no-BaB path, runs/method2p_bab when --bab)")
     p.add_argument("--sigma_weights", type=float, nargs="+",
                    default=[0.3, 1.5, 1.2])
     p.add_argument("--kappa", type=float, default=0.001)
     p.add_argument("--epsilon_inner", type=float, default=0.05)
+    p.add_argument("--bab", action="store_true",
+                   help="enable CT-BaB-style training pipeline (ctbab "
+                        "wrapper output, training-time input_split, PGD "
+                        "adversaries, chunk-consistency regularizer)")
+    p.add_argument("--chunk_consistency_weight", type=float, default=0.1,
+                   help="weight on the MPC chunk-consistency regularizer "
+                        "(only active when --bab is set)")
     args = p.parse_args()
 
+    if args.run_dir is None:
+        run_dir = DEFAULT_BAB_RUN_DIR if args.bab else DEFAULT_RUN_DIR
+    else:
+        run_dir = Path(args.run_dir).resolve()
     global RUN_DIR
-    RUN_DIR = Path(args.run_dir).resolve()
+    RUN_DIR = run_dir
 
     if not (args.skip_train or args.export_only):
         train(horizon=args.horizon, epochs=args.epochs, device=args.device,
               run_dir=RUN_DIR,
               sigma_weights=args.sigma_weights, kappa=args.kappa,
-              epsilon_inner=args.epsilon_inner)
+              epsilon_inner=args.epsilon_inner,
+              bab=args.bab,
+              chunk_consistency_weight=args.chunk_consistency_weight)
     export_roa_grid(rho=args.rho, resolution=args.resolution,
                     device=args.device)
 
