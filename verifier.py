@@ -39,6 +39,7 @@ class CTBaB_Wrapper(nn.Module):
     def __init__(self, policy: MPCPolicyNet, lyapunov: LyapunovNet,
                  dynamics: InvertedPendulumDynamics,
                  gamma: float = 0.95, kappa: float = 0.01,
+                 sigma_weights=None, alpha: float = 0.02,
                  emit_trajectory: bool = False):
         super().__init__()
         self.policy = policy
@@ -46,8 +47,24 @@ class CTBaB_Wrapper(nn.Module):
         self.dynamics = dynamics
         self.gamma = gamma
         self.kappa = kappa
+        self.alpha = alpha
         self.horizon = policy.horizon
         self.action_dim = policy.action_dim
+        # σ-mode (Long et al. / CT-BaB mstep): if sigma_weights is given, use
+        # explicit per-step σ_k and α-margin in place of γ^{k-1} and κ.
+        if sigma_weights is None:
+            self._use_sigma = False
+        else:
+            self._use_sigma = True
+            assert len(sigma_weights) == self.horizon, (
+                f"sigma_weights length ({len(sigma_weights)}) "
+                f"must equal horizon ({self.horizon})"
+            )
+            # Register as buffer so device-move + auto_LiRPA tracing both work.
+            self.register_buffer(
+                "sigma_weights",
+                torch.tensor(list(sigma_weights), dtype=torch.float32),
+            )
         # If True, forward() returns [F_val, V_0, x_1, ..., x_m] matching
         # CT-BaB's mstep verification signature so the same BaB / verification
         # configs can drive both methods. Default False keeps backwards-
@@ -72,11 +89,13 @@ class CTBaB_Wrapper(nn.Module):
         V_0 = self.lyapunov(x)  # (batch, 1)
 
         # 3) Unroll dynamics step-by-step with 2D slicing (no 3D reshape).
-        #    Evaluate V at each step and accumulate discounted sum directly.
+        #    Evaluate V at each step and accumulate weighted sum directly.
         weighted_V_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
         current_x = x
-        gamma_k = 1.0  # gamma^0
         x_next_list: list[torch.Tensor] = []
+        if self._use_sigma:
+            sig = self.sigma_weights  # (m,) buffer
+        gamma_k = 1.0  # gamma^0 (geometric mode only)
         for k in range(self.horizon):
             # 2D slice: u_flat[:, k*ad:(k+1)*ad]  (auto_LiRPA friendly)
             start = k * self.action_dim
@@ -86,11 +105,15 @@ class CTBaB_Wrapper(nn.Module):
             if self.emit_trajectory:
                 x_next_list.append(current_x)
             V_k = self.lyapunov(current_x)  # (batch, 1)
-            weighted_V_sum = weighted_V_sum + gamma_k * V_k
-            gamma_k = gamma_k * self.gamma
+            if self._use_sigma:
+                weighted_V_sum = weighted_V_sum + sig[k] * V_k
+            else:
+                weighted_V_sum = weighted_V_sum + gamma_k * V_k
+                gamma_k = gamma_k * self.gamma
 
-        # 4) F(x) = (1/m) * sum(gamma^{k-1} * V_k) - (1 - kappa) * V_0
-        F_val = weighted_V_sum / self.horizon - (1.0 - self.kappa) * V_0
+        # 4) F(x) = (1/m) * Σ w_k V_k − (1 − margin) V_0
+        margin = self.alpha if self._use_sigma else self.kappa
+        F_val = weighted_V_sum / self.horizon - (1.0 - margin) * V_0
 
         parts = [F_val, V_0]
         if self.emit_trajectory:
@@ -98,11 +121,88 @@ class CTBaB_Wrapper(nn.Module):
         return torch.cat(parts, dim=-1)
 
 
+class RecedingU_Wrapper(nn.Module):
+    """End-to-end verification graph for the receding-horizon U-decrease
+    (Method 2′, per PLAN_RECEDING_U.md).
+
+    Forward pass:
+
+        chunk1 = π(x_t)         (single policy call)
+        x_1, x_2, x_3 = open-loop unroll of chunk1 from x_t
+        V_0..V_3 = LyapunovNet on x_t..x_3
+
+        chunk2 = π(x_1)         (second policy call -- one nesting level)
+        x'_2, x'_3, x'_4 = open-loop unroll of chunk2 from x_1
+        V'_2, V'_3, V'_4 = LyapunovNet on those
+
+        U_t   = V_0 + σ_1 V_1 + σ_2 V_2 + σ_3 V_3
+        U_t+1 = V_1 + σ_1 V'_2 + σ_2 V'_3 + σ_3 V'_4
+        F     = U_t+1 − (1 − κ) U_t
+
+    Output: (batch, 2) -- column 0 = F, column 1 = V_0.
+    Same signature as CTBaB_Wrapper so train.py and the BaB driver are
+    indifferent to which wrapper they receive.
+    """
+
+    def __init__(self, policy: MPCPolicyNet, lyapunov: LyapunovNet,
+                 dynamics: InvertedPendulumDynamics,
+                 sigma_weights, kappa: float = 0.001):
+        super().__init__()
+        self.policy = policy
+        self.lyapunov = lyapunov
+        self.dynamics = dynamics
+        self.kappa = kappa
+        self.horizon = policy.horizon
+        self.action_dim = policy.action_dim
+        assert len(sigma_weights) == self.horizon, (
+            f"sigma_weights length ({len(sigma_weights)}) "
+            f"must equal horizon ({self.horizon})"
+        )
+        self.register_buffer(
+            "sigma_weights",
+            torch.tensor(list(sigma_weights), dtype=torch.float32),
+        )
+
+    def _unroll_chunk(self, x0: torch.Tensor, u_flat: torch.Tensor) -> list:
+        """Open-loop unroll: returns [x0, x1, ..., x_m] (length m+1)."""
+        states = [x0]
+        current = x0
+        for k in range(self.horizon):
+            start = k * self.action_dim
+            end = start + self.action_dim
+            u_k = u_flat[:, start:end]
+            current = self.dynamics.step(current, u_k)
+            states.append(current)
+        return states
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Chunk 1: single policy call on x_t
+        u_flat_1 = self.policy(x)                              # (B, m*nu)
+        states1 = self._unroll_chunk(x, u_flat_1)              # length m+1
+
+        # V_0 (returned alongside F) and U_t
+        V_0 = self.lyapunov(states1[0])
+        U_t = V_0
+        for k in range(1, self.horizon + 1):
+            U_t = U_t + self.sigma_weights[k - 1] * self.lyapunov(states1[k])
+
+        # Chunk 2: re-query at x_{t+1} = states1[1]  (one level of policy nesting)
+        x_tp1 = states1[1]
+        u_flat_2 = self.policy(x_tp1)
+        states2 = self._unroll_chunk(x_tp1, u_flat_2)          # head = x_tp1
+
+        # U_{t+1} re-uses V(x_tp1); recomputing keeps the auto_LiRPA graph clean
+        # (no shared subgraph reuse).
+        U_tp1 = self.lyapunov(states2[0])
+        for k in range(1, self.horizon + 1):
+            U_tp1 = U_tp1 + self.sigma_weights[k - 1] * self.lyapunov(states2[k])
+
+        F_val = U_tp1 - (1.0 - self.kappa) * U_t
+        return torch.cat([F_val, V_0], dim=-1)                 # (B, 2)
+
+
 def build_models(cfg, device, emit_trajectory: bool = False):
-    """
-    Factory function: build all models from config.
-    Single source of truth for model construction (used by train.py and evaluate.py).
-    """
+    """Factory: build all models from config. Dispatches wrapper on cfg.mode."""
     u_lo = torch.tensor([-cfg.max_torque])
     u_up = torch.tensor([cfg.max_torque])
 
@@ -126,11 +226,31 @@ def build_models(cfg, device, emit_trajectory: bool = False):
         g=cfg.gravity, dt=cfg.dt,
     ).to(device)
 
-    wrapper = CTBaB_Wrapper(
-        policy=policy, lyapunov=lyapunov, dynamics=dynamics,
-        gamma=cfg.gamma, kappa=cfg.kappa,
-        emit_trajectory=emit_trajectory,
-    ).to(device)
+    mode = getattr(cfg, "mode", "block")
+    if mode == "block":
+        wrapper = CTBaB_Wrapper(
+            policy=policy, lyapunov=lyapunov, dynamics=dynamics,
+            gamma=cfg.gamma, kappa=cfg.kappa,
+            sigma_weights=getattr(cfg, "sigma_weights", None),
+            alpha=getattr(cfg, "alpha", 0.02),
+            emit_trajectory=emit_trajectory,
+        ).to(device)
+    elif mode == "receding":
+        sigma = getattr(cfg, "sigma_weights", None)
+        if sigma is None:
+            raise ValueError("mode='receding' requires cfg.sigma_weights")
+        if emit_trajectory:
+            raise NotImplementedError(
+                "emit_trajectory not supported in receding mode (unused by our BaB)"
+            )
+        wrapper = RecedingU_Wrapper(
+            policy=policy, lyapunov=lyapunov, dynamics=dynamics,
+            sigma_weights=sigma, kappa=cfg.kappa,
+        ).to(device)
+    else:
+        raise ValueError(
+            f"unknown cfg.mode={mode!r} (expected 'block' or 'receding')"
+        )
 
     return policy, lyapunov, dynamics, wrapper
 

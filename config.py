@@ -9,7 +9,7 @@ backwards-compatibility with existing scripts.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Union
+from typing import List, Optional, Union
 
 
 @dataclass
@@ -55,6 +55,20 @@ class Config:
     kappa: float = 0.001
     rho: float = 1.0
     bound_method: str = "CROWN"  # IBP, CROWN, alpha-CROWN
+
+    # Optional σ-weight aggregation (Long et al. 2025 / CT-BaB mstep):
+    #   F(x) = (1/m) Σ σ_k V(x_k) − (1 − alpha) V(x_0)
+    # When sigma_weights is None, geometric-γ form above is used (kappa active).
+    # When sigma_weights is given, σ-mode is active (alpha replaces kappa).
+    sigma_weights: Optional[List[float]] = None
+    alpha: float = 0.02
+
+    # Method 2′ (receding-horizon U-decrease) selector. When mode="receding",
+    # the verifier wrapper computes F(x) = U_{t+1} − (1−κ) U_t and the loss
+    # masks by V(x) ∈ (ε, ρ]. When mode="block" (default), the existing
+    # block-wise CTBaB_Wrapper / MultiStepLyapunovLoss are used.
+    mode: str = "block"
+    epsilon_inner: float = 0.05
 
     # Domain (state-space ROI for training/verification — CT-BaB
     # pendulum_small_torque.yaml: lower_limit=[-12,-12], upper_limit=[12,12])
