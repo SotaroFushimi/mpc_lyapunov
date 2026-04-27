@@ -210,3 +210,175 @@ class RecedingHorizonULoss(nn.Module):
         sorted_viol = torch.sort(rho_violation.squeeze(-1))[0]
         n = max(int(sorted_viol.shape[0] * ratio), 1)
         return sorted_viol[:n].mean()
+
+
+class RecedingHorizonULossV2(nn.Module):
+    """CT-BaB-style three-mode loss for receding-horizon U-decrease.
+
+    Consumes the ctbab-format output of ``RecedingU_Wrapper`` (set
+    ``cfg.wrapper_output_format = "ctbab"``):
+
+      ``y[:, 0]    = -V(x)``         (CT-BaB sign convention)
+      ``y[:, 1]    = F = U_{t+1} - (1-κ) U_t``
+      ``y[:, 2:]   = ROI containment violations of x_1`` (already ReLU'd:
+                     2*x_dim columns, lower-edge then upper-edge)
+
+    Three modes (selected by ``loss_term``), mirroring CT-BaB's
+    ``LyapunovLoss`` (`models/loss.py`):
+
+      ``"empirical"``: ``y`` is the wrapper output at PGD adversarial points.
+                       ``-y[:, 0]`` is the true ``V(x_adv)``.
+      ``"verified"`` : ``y`` is the CROWN upper bound over an input box, and
+                       ``y_M = model(x_M)`` is the forward at the box midpoint.
+                       ``-y[:, 0]`` is then a *lower bound* on V over the box.
+                       Used to decide if the box intersects the certified band.
+      ``"rho"``      : ``y`` is the wrapper output at uniform samples in a
+                       ``rho_size * ROI`` box. Only the V column is consumed.
+
+    Eps-ball exclusion (per (P′)): F<0 is required only on
+    ``{x : ε < V(x) ≤ ρ}``. In verified mode we use the conservative
+    ``in_band = (V_lower > ε) & (V_lower ≤ ρ)`` so any box that might cross
+    the eps-ball is dropped from the certification loss — keeping the loss
+    safe without needing an extra V upper-bound CROWN pass.
+
+    The ``next_in`` punishment trick (CT-BaB ``LyapunovLoss._get_*_loss``
+    line 121-122): if the ROI containment fails, replace the F penalty with
+    ``max(F_pen, ρ - V)`` so the offending point is pushed *out* of the
+    sublevel set rather than fixed in place.
+    """
+
+    def __init__(self, valid_lower, valid_upper, rho: float = 1.0,
+                 rho_size: float = 1.0, rho_ratio: float = 0.8,
+                 margin: float = 1e-4, epsilon_inner: float = 0.05,
+                 kappa: float = 0.001):
+        super().__init__()
+        self.register_buffer(
+            "valid_lower",
+            torch.as_tensor(list(valid_lower), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "valid_upper",
+            torch.as_tensor(list(valid_upper), dtype=torch.float32),
+        )
+        self.rho = rho
+        self.rho_size = rho_size
+        self.rho_ratio = rho_ratio
+        self.margin = margin
+        self.epsilon_inner = epsilon_inner
+        self.kappa = kappa
+
+    # ----- internal helpers --------------------------------------------------
+    def _split(self, y: torch.Tensor):
+        """Decompose ctbab-format output: returns (V, F_raw, roi_components).
+
+        ``y`` accepted shapes: (B, adv_dim) or (B, M, adv_dim).
+        Returns shapes match the input (with the last dim collapsed):
+          V:        (...,)
+          F_raw:    (...,)
+          roi_vio:  (..., 2*x_dim)  — already non-negative
+        """
+        V = -y[..., 0]                       # = V(x) for empirical, V_lower for verified
+        F_raw = y[..., 1]
+        roi_vio = y[..., 2:]
+        return V, F_raw, roi_vio
+
+    def _band_mask(self, V: torch.Tensor) -> torch.Tensor:
+        """Eps-ball-excluding sublevel mask: ε < V ≤ ρ."""
+        return (V > self.epsilon_inner) & (V <= self.rho)
+
+    # ----- mode entry points -------------------------------------------------
+    def _get_rho_loss(self, y: torch.Tensor) -> dict:
+        V = -y[:, 0]                                          # (B,)
+        inside = V <= self.rho
+        rho_vio = F.relu(V - self.rho)
+        if inside.float().mean() >= self.rho_ratio:
+            loss_rho = V.sum() * 0.0                          # gradient-connected zero
+        else:
+            sorted_v = torch.sort(rho_vio)[0]
+            n = max(int(rho_vio.shape[0] * self.rho_ratio), 1)
+            loss_rho = sorted_v[:n].mean()
+        return {"loss": loss_rho, "inside": inside}
+
+    def _get_empirical_loss(self, y: torch.Tensor) -> dict:
+        # Accept (B, adv_dim) or (B, M, adv_dim); promote to 3D.
+        if y.dim() == 2:
+            y = y.unsqueeze(1)
+        V, F_raw, roi_vio = self._split(y)                    # (..., M)
+        in_band = self._band_mask(V)                          # (B, M)
+
+        violation_next = roi_vio.sum(-1)                       # (B, M) — already >=0
+        # F-decrease margin scaled by V (CT-BaB pattern)
+        scale = V.clamp(min=1e-8, max=1.0)
+        violation_V = F.relu(F_raw + self.margin * scale) / scale
+
+        next_in = violation_next <= 0
+        violation_V = torch.where(
+            next_in,
+            violation_V,
+            torch.max(violation_V, self.rho - V),
+        )
+
+        loss = (in_band.float() * (violation_V + violation_next)).sum(-1)  # (B,)
+        # Diagnostics
+        violation_all = torch.cat([F_raw.unsqueeze(-1), roi_vio], dim=-1)  # (B, M, 1+2*x_dim)
+        safe_violation = (violation_all <= 0).all(-1)                       # (B, M)
+        safe = (~in_band) | safe_violation                                  # (B, M)
+        return {
+            "loss": loss,
+            "inside": in_band.any(-1),
+            "safe": safe.all(-1),
+            "safe_violation": safe_violation.all(-1),
+        }
+
+    def _get_verified_loss(self, y: torch.Tensor, y_M: torch.Tensor,
+                           normalize: bool = True) -> dict:
+        V_lower, F_ub, roi_vio_ub = self._split(y)            # (B,)
+        # In verified mode, use lower-bound V; treat boxes whose V_lower is
+        # entirely below the eps-ball as "not in band" (safe drop).
+        in_band = self._band_mask(V_lower)                    # (B,)
+
+        violation_next = F.relu(roi_vio_ub).sum(-1)           # (B,)
+
+        if normalize:
+            scale = (-y_M[:, 0]).clamp(min=1e-8, max=1.0)
+            violation_V = F.relu(F_ub + self.margin * scale) / scale
+        else:
+            violation_V = F.relu(F_ub + self.margin)
+
+        next_in = violation_next <= 0
+        violation_V = torch.where(
+            next_in,
+            violation_V,
+            torch.max(violation_V, self.rho - V_lower),
+        )
+
+        loss = in_band.float() * (violation_V + violation_next)
+        violation_all = torch.cat(
+            [F_ub.unsqueeze(-1), roi_vio_ub], dim=-1
+        )                                                      # (B, 1+2*x_dim)
+        safe_violation = (violation_all <= 0).all(-1)
+        safe = (~in_band) | safe_violation
+        if violation_all.numel() > 0:
+            max_violation = (in_band.float()
+                             * F.relu(violation_all).sum(-1)).max()
+        else:
+            max_violation = torch.tensor(
+                0.0, device=y.device, dtype=y.dtype,
+            )
+        return {
+            "loss": loss,
+            "inside": in_band,
+            "safe": safe,
+            "safe_violation": safe_violation,
+            "max_violation": max_violation,
+        }
+
+    def forward(self, loss_term: str, y: torch.Tensor = None,
+                y_M: torch.Tensor = None, normalize: bool = True) -> dict:
+        if loss_term == "empirical":
+            return self._get_empirical_loss(y)
+        if loss_term == "verified":
+            return self._get_verified_loss(y, y_M, normalize=normalize)
+        if loss_term == "rho":
+            return self._get_rho_loss(y)
+        raise ValueError(f"unknown loss_term={loss_term!r}")
