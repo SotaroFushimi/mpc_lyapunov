@@ -563,6 +563,18 @@ if __name__ == "__main__":
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--dir", dest="output_dir", type=str, default="outputs",
                         help="Output directory for checkpoints, logs, and final model")
+    parser.add_argument("--use_taylor", action="store_true",
+                        help="Use Taylor linearized rollout in V_cand loop")
+    parser.add_argument("--taylor_anchor", choices=["x_t", "per_step"],
+                        default=None)
+    parser.add_argument("--taylor_quadratic_residual",
+                        choices=["true", "false"], default=None)
+    parser.add_argument("--sigma_trainable", action="store_true")
+    parser.add_argument("--sigma_param_form",
+                        choices=["free", "gamma", "monotone"], default=None)
+    parser.add_argument("--sigma_lr_mul", type=float, default=None)
+    parser.add_argument("--sigma_l2", type=float, default=None)
+    parser.add_argument("--sigma_freeze_ratio", type=float, default=None)
     args = parser.parse_args()
 
     cfg = Config()
@@ -574,5 +586,23 @@ if __name__ == "__main__":
         cfg.gamma = args.gamma
     if args.device is not None:
         cfg.device = args.device
+    if args.use_taylor:
+        cfg.use_taylor = True
+    if args.taylor_anchor is not None:
+        cfg.taylor_anchor = args.taylor_anchor
+    if args.taylor_quadratic_residual is not None:
+        cfg.taylor_include_quadratic_residual = (
+            args.taylor_quadratic_residual == "true"
+        )
+    if args.sigma_trainable:
+        cfg.sigma_trainable = True
+    if args.sigma_param_form is not None:
+        cfg.sigma_param_form = args.sigma_param_form
+    if args.sigma_lr_mul is not None:
+        cfg.sigma_lr_multiplier = args.sigma_lr_mul
+    if args.sigma_l2 is not None:
+        cfg.sigma_l2 = args.sigma_l2
+    if args.sigma_freeze_ratio is not None:
+        cfg.sigma_freeze_until_epoch_ratio = args.sigma_freeze_ratio
 
     train(cfg, output_dir=args.output_dir)
