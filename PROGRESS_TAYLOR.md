@@ -5,7 +5,7 @@ Status: in-progress
 
 ## Tasks
 - [x] T1  progress log init
-- [ ] T2  dynamics: Taylor step + tests
+- [x] T2  dynamics: Taylor step + tests
 - [ ] T3  dynamics: rollout Taylor option + tests
 - [ ] T4  config: Taylor + sigma_trainable knobs
 - [ ] T5  wrapper: Taylor forward + x_1_true override + tests
