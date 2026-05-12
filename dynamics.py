@@ -121,10 +121,22 @@ class InvertedPendulumDynamics(nn.Module):
         (θ-θ_a)² which conservatively bounds the residual from above.
         Required for soundness when comparing F_upper against 0.
         """
+        # Compute J(x_a) @ (x - x_a) WITHOUT torch.bmm or 3D reshape so
+        # auto_LiRPA can trace the graph. For the inverted pendulum:
+        #   J = [[0,            1     ],
+        #        [(g/l) cosθ_a, -β/ml²]]
+        # so J @ dx = [ dx[1],
+        #               (g/l) cosθ_a · dx[0] + (-β/ml²) · dx[1] ].
         h_a = self.h_at(x_anchor, u)
-        J = self.jacobian_at(x_anchor)
-        dx = (x - x_anchor).unsqueeze(-1)
-        Jdx = torch.bmm(J, dx).squeeze(-1)
+        theta_a = x_anchor[:, 0:1]
+        dtheta = x[:, 0:1] - x_anchor[:, 0:1]
+        dthetadot = x[:, 1:2] - x_anchor[:, 1:2]
+        ml2 = self.m_val * self.l_val * self.l_val
+        cos_theta_a = torch.cos(theta_a)
+        Jdx_0 = dthetadot
+        Jdx_1 = (self.g_val / self.l_val) * cos_theta_a * dtheta \
+                + (-self.beta_val / ml2) * dthetadot
+        Jdx = torch.cat([Jdx_0, Jdx_1], dim=-1)
         x_next = x + self.dt_val * (h_a + Jdx)
 
         if include_quadratic_residual:

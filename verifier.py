@@ -163,7 +163,10 @@ class RecedingU_Wrapper(nn.Module):
                  dynamics: InvertedPendulumDynamics,
                  sigma_weights, kappa: float = 0.001,
                  output_format: str = "compact",
-                 state_lower=None, state_upper=None):
+                 state_lower=None, state_upper=None,
+                 use_taylor: bool = False,
+                 taylor_anchor: str = "x_t",
+                 taylor_include_quadratic_residual: bool = True):
         super().__init__()
         self.policy = policy
         self.lyapunov = lyapunov
@@ -200,65 +203,75 @@ class RecedingU_Wrapper(nn.Module):
                 torch.as_tensor(list(state_upper), dtype=torch.float32),
             )
 
+        # Taylor opts. Phase 1: 'x_t' / 'per_step' anchors only.
+        self.use_taylor = bool(use_taylor)
+        if taylor_anchor not in ("x_t", "per_step"):
+            raise ValueError(
+                f"taylor_anchor={taylor_anchor!r} not in {{'x_t','per_step'}}"
+            )
+        self.taylor_anchor = taylor_anchor
+        self.taylor_include_quadratic_residual = bool(
+            taylor_include_quadratic_residual
+        )
+
     def _unroll_chunk(self, x0: torch.Tensor, u_flat: torch.Tensor) -> list:
-        """Open-loop unroll: returns [x0, x1, ..., x_m] (length m+1)."""
-        states = [x0]
-        current = x0
-        for k in range(self.horizon):
-            start = k * self.action_dim
-            end = start + self.action_dim
-            u_k = u_flat[:, start:end]
-            current = self.dynamics.step(current, u_k)
-            states.append(current)
-        return states
+        """Open-loop unroll: returns [x0, x1, ..., x_m] (length m+1).
+
+        Delegates to `dynamics.rollout` so the Taylor branch (selected by
+        self.use_taylor) and the analytic branch share one code path.
+        Soundness of K=1 ROI containment and chunk2 anchor is enforced in
+        `forward()` by computing x_1_true = dynamics.step(x_t, u_0) outside
+        this rollout (Taylor-only) chain.
+        """
+        from dynamics import rollout
+        return rollout(
+            self.dynamics, x0, u_flat,
+            action_dim=self.action_dim, horizon=self.horizon,
+            use_taylor=self.use_taylor,
+            taylor_anchor=self.taylor_anchor,
+            include_quadratic_residual=self.taylor_include_quadratic_residual,
+        )
 
     def compute_chunk_residuals(self, x: torch.Tensor) -> torch.Tensor:
         """MPC-shifting consistency residuals between chunk1 and chunk2.
 
-        chunk1 = π(x_t)        = [a_0, a_1, ..., a_{m-1}]   (apply at t..t+m-1)
-        chunk2 = π(x_{t+1})    = [b_0, b_1, ..., b_{m-1}]   (apply at t+1..t+m)
+        chunk1 = π(x_t)        = [a_0, a_1, ..., a_{m-1}]
+        chunk2 = π(x_{t+1})    = [b_0, b_1, ..., b_{m-1}]   with x_{t+1} ANALYTIC
 
-        At time t+k for k = 1..m-1, chunk1 plans a_k and chunk2 plans b_{k-1}.
-        For a perfectly receding-horizon-consistent policy these should match,
-        so the residual
-
-            r_k = a_k − b_{k-1}      (k = 1..m-1)
-
-        is a training-only regularizer. Verification semantics are untouched —
-        this method is NOT called during BoundedModule tracing.
-
-        Returns:
-            residuals: (B, (m-1) * action_dim)  stacked along the channel axis
+        r_k = a_k − b_{k-1}    (k = 1..m-1)   -- training-only regularizer.
         """
-        u_flat_1 = self.policy(x)                              # (B, m*nu)
-        states1 = self._unroll_chunk(x, u_flat_1)
-        u_flat_2 = self.policy(states1[1])                     # (B, m*nu)
+        u_flat_1 = self.policy(x)
+        u_0 = u_flat_1[:, 0:self.action_dim]
+        x_1_true = self.dynamics.step(x, u_0)
+        u_flat_2 = self.policy(x_1_true)
         nu = self.action_dim
         residuals = []
-        for k in range(1, self.horizon):                       # k = 1..m-1
+        for k in range(1, self.horizon):
             a_k = u_flat_1[:, k * nu:(k + 1) * nu]
             b_km1 = u_flat_2[:, (k - 1) * nu:k * nu]
             residuals.append(a_k - b_km1)
-        return torch.cat(residuals, dim=-1)                    # (B, (m-1)*nu)
+        return torch.cat(residuals, dim=-1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Chunk 1: single policy call on x_t
+        # ----- chunk 1 from x_t (Taylor or analytic per self.use_taylor) -----
         u_flat_1 = self.policy(x)                              # (B, m*nu)
         states1 = self._unroll_chunk(x, u_flat_1)              # length m+1
 
-        # V_0 (returned alongside F) and U_t
         V_0 = self.lyapunov(states1[0])
         U_t = V_0
         for k in range(1, self.horizon + 1):
             U_t = U_t + self.sigma_weights[k - 1] * self.lyapunov(states1[k])
 
-        # Chunk 2: re-query at x_{t+1} = states1[1]  (one level of policy nesting)
-        x_tp1 = states1[1]
-        u_flat_2 = self.policy(x_tp1)
-        states2 = self._unroll_chunk(x_tp1, u_flat_2)          # head = x_tp1
+        # ----- ALWAYS-ANALYTIC x_1 for soundness -----
+        # K=1 ROI containment + chunk2 anchor MUST use the true dynamics, not
+        # Taylor. When use_taylor=False this equals states1[1] up to fp noise.
+        u_0 = u_flat_1[:, 0:self.action_dim]
+        x_1_true = self.dynamics.step(x, u_0)
 
-        # U_{t+1} re-uses V(x_tp1); recomputing keeps the auto_LiRPA graph clean
-        # (no shared subgraph reuse).
+        # ----- chunk 2 from analytic x_{t+1} -----
+        u_flat_2 = self.policy(x_1_true)
+        states2 = self._unroll_chunk(x_1_true, u_flat_2)
+
         U_tp1 = self.lyapunov(states2[0])
         for k in range(1, self.horizon + 1):
             U_tp1 = U_tp1 + self.sigma_weights[k - 1] * self.lyapunov(states2[k])
@@ -268,18 +281,12 @@ class RecedingU_Wrapper(nn.Module):
         if self.output_format == "compact":
             return torch.cat([F_val, V_0], dim=-1)             # (B, 2)
 
-        # CT-BaB-compatible layout. Sign of V is flipped to match
-        # ``LyapunovLoss._get_*_loss`` which reads ``lyapunov_x = -y[:, 0]``.
-        # ROI containment is K=1: only x_1 (= φ(x_t)) is required to stay in
-        # the ROI for one-step receding-horizon invariance.
-        # Broadcast bounds shape (x_dim,) over (B, x_dim) — keeps the
-        # constant operand free of any batch dim per auto_LiRPA's expectation.
-        x_1 = states1[1]
-        roi_lower_vio = torch.relu(self.state_lower - x_1)     # (B, x_dim)
-        roi_upper_vio = torch.relu(x_1 - self.state_upper)     # (B, x_dim)
+        # ctbab format: K=1 ROI uses analytic x_1_true (soundness-critical).
+        roi_lower_vio = torch.relu(self.state_lower - x_1_true)
+        roi_upper_vio = torch.relu(x_1_true - self.state_upper)
         return torch.cat(
             [-V_0, F_val, roi_lower_vio, roi_upper_vio], dim=-1
-        )                                                       # (B, 1+1+2*x_dim)
+        )
 
 
 def build_models(cfg, device, emit_trajectory: bool = False):
@@ -331,6 +338,10 @@ def build_models(cfg, device, emit_trajectory: bool = False):
             output_format=fmt,
             state_lower=getattr(cfg, "state_lower", None),
             state_upper=getattr(cfg, "state_upper", None),
+            use_taylor=getattr(cfg, "use_taylor", False),
+            taylor_anchor=getattr(cfg, "taylor_anchor", "x_t"),
+            taylor_include_quadratic_residual=getattr(
+                cfg, "taylor_include_quadratic_residual", True),
         ).to(device)
     else:
         raise ValueError(

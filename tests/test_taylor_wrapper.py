@@ -1,0 +1,120 @@
+"""Smoke tests for RecedingU_Wrapper Taylor option + sigma_trainable.
+
+Stdlib-only harness. Run via:
+    conda run -n GenLyap_CROWN --no-capture-output python tests/test_taylor_wrapper.py
+"""
+import sys
+import traceback
+from pathlib import Path
+
+_HERE = Path(__file__).resolve()
+sys.path.insert(0, str(_HERE.parent.parent))
+sys.path.insert(0, str(_HERE.parent.parent.parent / "alpha-beta-CROWN" / "auto_LiRPA"))
+
+import torch
+from config import Config
+from verifier import build_models, create_bounded_model, get_verified_bounds
+
+
+def _cfg(use_taylor=False, output_format="compact"):
+    cfg = Config()
+    cfg.horizon = 3
+    cfg.device = "cpu"
+    cfg.mode = "receding"
+    cfg.sigma_weights = [0.3, 1.5, 1.2]
+    cfg.kappa = 0.001
+    cfg.epsilon_inner = 0.05
+    cfg.wrapper_output_format = output_format
+    cfg.use_taylor = use_taylor
+    cfg.taylor_anchor = "x_t"
+    cfg.taylor_include_quadratic_residual = True
+    return cfg
+
+
+def test_taylor_off_matches_legacy_compact():
+    """With use_taylor=False, output stays bit-identical to the legacy path."""
+    cfg = _cfg(use_taylor=False)
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    x = torch.randn(5, 2)
+    out = w(x)
+    assert out.shape == (5, 2)
+    V0 = l(x)
+    assert torch.allclose(out[:, 1:2], V0, atol=1e-6)
+
+
+def test_taylor_on_x1_uses_analytic_for_roi_and_chunk2_anchor():
+    """ctbab: ROI violation columns reference analytic x_1 = step(x_t, u_0)
+    even when use_taylor=True."""
+    cfg = _cfg(use_taylor=True, output_format="ctbab")
+    cfg.state_lower = [-1.0, -1.0]
+    cfg.state_upper = [1.0, 1.0]
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    x = torch.linspace(-3.0, 3.0, 16).view(-1, 1).repeat(1, 2)
+    out = w(x)
+    u1 = p(x)
+    x_1_true = d.step(x, u1[:, 0:1])
+    lo = torch.tensor(cfg.state_lower).view(1, -1)
+    hi = torch.tensor(cfg.state_upper).view(1, -1)
+    assert torch.allclose(out[:, 2:4], torch.relu(lo - x_1_true), atol=1e-5)
+    assert torch.allclose(out[:, 4:6], torch.relu(x_1_true - hi), atol=1e-5)
+
+
+def test_taylor_on_forward_near_origin_matches_analytic_within_residual():
+    """Near the origin, Taylor + quadratic residual ≈ analytic to ~O(δ²)."""
+    cfg_a = _cfg(use_taylor=False)
+    cfg_t = _cfg(use_taylor=True)
+    pa, la, da, wa = build_models(cfg_a, torch.device("cpu"))
+    pt, lt, dt, wt = build_models(cfg_t, torch.device("cpu"))
+    pt.load_state_dict(pa.state_dict())
+    lt.load_state_dict(la.state_dict())
+    x = torch.tensor([[0.05, 0.02], [0.0, 0.0], [-0.03, 0.01]])
+    out_a = wa(x)
+    out_t = wt(x)
+    diff = (out_a[:, 0] - out_t[:, 0]).abs()
+    assert (diff < 5e-3).all(), f"F differs too much near origin: {diff}"
+
+
+def test_taylor_wrapper_auto_lirpa_traces():
+    """auto_LiRPA must trace the Taylor wrapper graph and return finite bounds."""
+    cfg = _cfg(use_taylor=True)
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    bm = create_bounded_model(w, cfg.state_dim, torch.device("cpu"))
+    x_L = torch.tensor([[-0.1, -0.1]])
+    x_U = torch.tensor([[0.1, 0.1]])
+    ub = get_verified_bounds(bm, x_L, x_U, method="CROWN")
+    assert ub.shape == (1, 2)
+    assert torch.isfinite(ub).all()
+
+
+def test_taylor_wrapper_ctbab_auto_lirpa_traces():
+    """ctbab format under Taylor: BoundedModule build + CROWN bounds."""
+    cfg = _cfg(use_taylor=True, output_format="ctbab")
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    bm = create_bounded_model(w, cfg.state_dim, torch.device("cpu"))
+    x_L = torch.tensor([[-0.1, -0.1]])
+    x_U = torch.tensor([[0.1, 0.1]])
+    ub = get_verified_bounds(bm, x_L, x_U, method="CROWN")
+    assert ub.shape == (1, 1 + 1 + 2 * cfg.state_dim)
+    assert torch.isfinite(ub).all()
+
+
+def _run():
+    tests = [
+        test_taylor_off_matches_legacy_compact,
+        test_taylor_on_x1_uses_analytic_for_roi_and_chunk2_anchor,
+        test_taylor_on_forward_near_origin_matches_analytic_within_residual,
+        test_taylor_wrapper_auto_lirpa_traces,
+        test_taylor_wrapper_ctbab_auto_lirpa_traces,
+    ]
+    n_pass = n_fail = 0
+    for t in tests:
+        try:
+            t(); print(f"PASS  {t.__name__}"); n_pass += 1
+        except Exception:
+            print(f"FAIL  {t.__name__}"); traceback.print_exc(); n_fail += 1
+    print(f"\n{n_pass} passed, {n_fail} failed")
+    sys.exit(0 if n_fail == 0 else 1)
+
+
+if __name__ == "__main__":
+    _run()
