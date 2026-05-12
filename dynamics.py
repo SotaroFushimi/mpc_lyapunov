@@ -68,6 +68,77 @@ class InvertedPendulumDynamics(nn.Module):
         x_next = torch.cat([theta_next, theta_dot_next], dim=-1)
         return x_next
 
+    def h_at(self, x_anchor: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+        """Continuous-time vector field h(x_anchor, u) ∈ R^2.
+
+        sin/cos are called exactly once per anchor — same wrap cost whether
+        we step 1 or m times under the same anchor.
+        """
+        theta_a = x_anchor[:, 0:1]
+        theta_dot_a = x_anchor[:, 1:2]
+        ml2 = self.m_val * self.l_val * self.l_val
+        h0 = theta_dot_a
+        h1 = (
+            (-self.beta_val / ml2) * theta_dot_a
+            + (self.g_val / self.l_val) * torch.sin(theta_a)
+            + u / ml2
+        )
+        return torch.cat([h0, h1], dim=-1)
+
+    def jacobian_at(self, x_anchor: torch.Tensor) -> torch.Tensor:
+        """Continuous Jacobian ∂h/∂x at x_anchor — shape (B, 2, 2).
+
+        J = [[0,           1     ],
+             [(g/l)cosθ_a, -β/ml²]]
+        """
+        theta_a = x_anchor[:, 0:1]
+        ml2 = self.m_val * self.l_val * self.l_val
+        cos_theta_a = torch.cos(theta_a)
+        zeros = torch.zeros_like(cos_theta_a)
+        ones = torch.ones_like(cos_theta_a)
+        row0 = torch.cat([zeros, ones], dim=-1).unsqueeze(1)
+        row1 = torch.cat([
+            (self.g_val / self.l_val) * cos_theta_a,
+            (-self.beta_val / ml2) * ones,
+        ], dim=-1).unsqueeze(1)
+        return torch.cat([row0, row1], dim=1)
+
+    def step_taylor(self, x: torch.Tensor, u: torch.Tensor,
+                    x_anchor: torch.Tensor,
+                    include_quadratic_residual: bool = True) -> torch.Tensor:
+        """One Euler step under Taylor first-order linearization at anchor.
+
+            f̂(x, u; x_a) = x + dt · [h(x_a, u) + J_h(x_a) (x - x_a)]
+                         + (optional) 0.5 dt (g/l) (θ - θ_a)² · e₂
+
+        sin/cos are only called inside h_at / jacobian_at on x_anchor (NOT
+        on x), so taylor_anchor='x_t' over m steps incurs O(1) BoundSin/
+        BoundCos calls.
+
+        The optional quadratic residual over-approximates |R_sin| ≤
+        0.5(θ-θ_a)² by adding it to the θ̇_next channel: under input
+        perturbation auto_LiRPA's BoundMul produces an upper bound on
+        (θ-θ_a)² which conservatively bounds the residual from above.
+        Required for soundness when comparing F_upper against 0.
+        """
+        h_a = self.h_at(x_anchor, u)
+        J = self.jacobian_at(x_anchor)
+        dx = (x - x_anchor).unsqueeze(-1)
+        Jdx = torch.bmm(J, dx).squeeze(-1)
+        x_next = x + self.dt_val * (h_a + Jdx)
+
+        if include_quadratic_residual:
+            theta_diff = x[:, 0:1] - x_anchor[:, 0:1]
+            quad = theta_diff * theta_diff
+            residual_thetadot = (
+                0.5 * self.dt_val * (self.g_val / self.l_val) * quad
+            )
+            zero_theta = torch.zeros_like(residual_thetadot)
+            residual = torch.cat([zero_theta, residual_thetadot], dim=-1)
+            x_next = x_next + residual
+
+        return x_next
+
 
 def rollout(dynamics: nn.Module, x0: torch.Tensor,
             u_flat: torch.Tensor, action_dim: int, horizon: int) -> list:
