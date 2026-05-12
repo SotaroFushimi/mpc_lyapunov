@@ -172,6 +172,33 @@ def test_sigma_gradient_flows_through_forward():
                               torch.zeros_like(w.sigma_raw.grad))
 
 
+def test_train_5_epochs_with_sigma_trainable_no_nan():
+    """5-epoch receding+ctbab smoke run with sigma_trainable=True must
+    finish without NaN."""
+    import tempfile
+    from train import train
+
+    cfg = _cfg_sigma(sigma_trainable=True, sigma_param_form="free")
+    cfg.sigma_init = [0.3, 1.5, 1.2]
+    cfg.wrapper_output_format = "ctbab"
+    cfg.epochs = 5
+    cfg.batch_size = 4
+    cfg.log_interval = 1
+    cfg.save_interval = 100
+    cfg.pgd_steps = 2
+    cfg.pgd_restarts = 1
+    cfg.max_init_size = 12.0
+    cfg.bound_method = "CROWN"
+    cfg.sigma_freeze_until_epoch_ratio = 0.0
+    cfg.sigma_lr_multiplier = 1.0
+    cfg.sigma_l2 = 0.0
+
+    with tempfile.TemporaryDirectory() as td:
+        policy, lyap, dyn = train(cfg, output_dir=td)
+        assert not any(torch.isnan(p).any() for p in policy.parameters())
+        assert not any(torch.isnan(p).any() for p in lyap.parameters())
+
+
 def _run():
     tests = [
         test_taylor_off_matches_legacy_compact,
@@ -184,6 +211,7 @@ def _run():
         test_sigma_trainable_monotone_decreasing,
         test_sigma_trainable_gamma_one_logit_param,
         test_sigma_gradient_flows_through_forward,
+        test_train_5_epochs_with_sigma_trainable_no_nan,
     ]
     n_pass = n_fail = 0
     for t in tests:

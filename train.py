@@ -68,7 +68,7 @@ def compute_empirical_loss(policy, lyapunov, dynamics, loss_fn, x, cfg):
         raise ValueError(f"unknown cfg.mode={mode!r}")
 
 
-def train(cfg: Config, output_dir: str = "outputs"):
+def train(cfg: Config, output_dir: str = "outputs", resume_from: str | None = None):
     """Top-level training entry. Dispatches between three paths:
 
     * mode='block'                                     -> _train_legacy (block γ/σ)
@@ -81,11 +81,17 @@ def train(cfg: Config, output_dir: str = "outputs"):
                                                           BaB hooks land in
                                                           Task 5)
 
+    ``resume_from`` only takes effect on the receding-BaB path; other paths
+    raise NotImplementedError when set.
+
     Returning ``(policy, lyapunov, dynamics)`` is preserved for both paths.
     """
     fmt = getattr(cfg, "wrapper_output_format", "compact")
     if cfg.mode == "receding" and fmt == "ctbab":
-        return _train_receding_bab(cfg, output_dir)
+        return _train_receding_bab(cfg, output_dir, resume_from=resume_from)
+    if resume_from is not None:
+        raise NotImplementedError(
+            "resume_from is only supported for mode='receding' + ctbab wrapper")
     return _train_legacy(cfg, output_dir)
 
 
@@ -238,7 +244,8 @@ def _train_legacy(cfg: Config, output_dir: str = "outputs"):
     return policy, lyapunov, dynamics
 
 
-def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
+def _train_receding_bab(cfg: Config, output_dir: str = "outputs",
+                        resume_from: str | None = None):
     """Receding-U with CT-BaB-style verified loss + PGD attacker.
 
     Pipeline per training step (mirrors ``CT-BaB/train.py:train_step``):
@@ -288,8 +295,32 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
     )
 
     # --- optimizer / scheduler ---
-    params = list(policy.parameters()) + list(lyapunov.parameters())
-    optimizer = torch.optim.Adam(params, lr=cfg.lr)
+    # Param groups: sigma on its own LR multiplier + weight decay.
+    # wrapper.named_parameters() recurses through self.policy, self.lyapunov,
+    # and the sigma params owned directly by RecedingU_Wrapper. dynamics has
+    # buffers only (no parameters), so this single sweep covers everything.
+    sigma_param_names = ("sigma_raw", "gamma_logit", "sigma_deltas")
+    sigma_params, base_params = [], []
+    for name, p in wrapper.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(tag in name for tag in sigma_param_names):
+            sigma_params.append(p)
+        else:
+            base_params.append(p)
+    params = base_params + sigma_params  # for grad_clip below
+    param_groups = [{"params": base_params, "lr": cfg.lr}]
+    if sigma_params:
+        param_groups.append({
+            "params": sigma_params,
+            "lr": cfg.lr * cfg.sigma_lr_multiplier,
+            "weight_decay": cfg.sigma_l2,
+        })
+        print(f"[receding-bab] sigma param group: "
+              f"{sum(p.numel() for p in sigma_params)} params, "
+              f"lr={cfg.lr * cfg.sigma_lr_multiplier}, "
+              f"weight_decay={cfg.sigma_l2}")
+    optimizer = torch.optim.Adam(param_groups)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(cfg.epochs, 1),
     )
@@ -310,8 +341,30 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
           f"sigma={list(cfg.sigma_weights)}, kappa={cfg.kappa}, "
           f"eps={cfg.epsilon_inner}, rho={cfg.rho}")
 
+    start_epoch = 1
+    if resume_from is not None:
+        st = torch.load(resume_from, map_location=device, weights_only=False)
+        policy.load_state_dict(st["policy"])
+        lyapunov.load_state_dict(st["lyapunov"])
+        if "optimizer" in st:
+            optimizer.load_state_dict(st["optimizer"])
+        start_epoch = int(st.get("epoch", 0)) + 1
+        # Cosine scheduler tracks epoch index; advance it to match.
+        for _ in range(start_epoch - 1):
+            scheduler.step()
+        print(f"[receding-bab] resumed from {resume_from}: "
+              f"start_epoch={start_epoch} (dataset pool restarts fresh; "
+              f"original split history is not persisted)")
+
     step = 0
-    for epoch in range(1, cfg.epochs + 1):
+    sigma_freeze_until = int(cfg.epochs * cfg.sigma_freeze_until_epoch_ratio)
+    for epoch in range(start_epoch, cfg.epochs + 1):
+        # Sigma freeze schedule: freeze sigma for first floor(ratio*epochs) epochs
+        # so V and pi reach a stable shape before sigma adapts.
+        if sigma_params:
+            freeze = epoch <= sigma_freeze_until
+            for p in sigma_params:
+                p.requires_grad_(not freeze)
         loader = get_data_loader(
             dataset, batch_size=cfg.batch_size, shuffle=True, num_workers=0,
         )
@@ -390,6 +443,29 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
                 if unsafe.any():
                     cap = (cfg.bab_max_num_domains - len(dataset)
                            - dataset.pending_domains)
+                    schedule = getattr(cfg, "bab_split_schedule", None)
+                    per_epoch_cap = -1
+                    matched = False
+                    if schedule:
+                        # schedule = sorted list of (end_epoch, cap_per_epoch).
+                        # Use the cap of the first phase whose end_epoch >= epoch.
+                        for end_e, cap_e in schedule:
+                            if epoch <= end_e:
+                                per_epoch_cap = cap_e
+                                matched = True
+                                break
+                    elif (cfg.bab_split_warmup_epochs > 0
+                          and epoch <= cfg.bab_split_warmup_epochs
+                          and cfg.bab_split_warmup_per_epoch > 0):
+                        per_epoch_cap = cfg.bab_split_warmup_per_epoch
+                        matched = True
+                    if not matched:
+                        if cfg.bab_max_splits_per_epoch > 0:
+                            per_epoch_cap = cfg.bab_max_splits_per_epoch
+                        else:
+                            per_epoch_cap = -1
+                    if per_epoch_cap > 0:
+                        cap = min(cap, per_epoch_cap - epoch_n_unsafe_split)
                     n_split = min(int(unsafe.sum().item()), cap)
                     if n_split > 0:
                         idx_dev = idx_cpu.to(device)
@@ -448,6 +524,13 @@ def _train_receding_bab(cfg: Config, output_dir: str = "outputs"):
                 writer.add_scalar(
                     "metric/ver_safe_ratio", last_n_safe / last_n_in, epoch,
                 )
+            if hasattr(wrapper, "sigma"):
+                with torch.no_grad():
+                    sig_now = wrapper.sigma.detach().cpu().tolist()
+                sig_str = ",".join(f"{s:.4f}" for s in sig_now)
+                writer.add_text("sigma/values", sig_str, epoch)
+                for kk, s in enumerate(sig_now):
+                    writer.add_scalar(f"sigma/k{kk+1}", s, epoch)
 
         if epoch % cfg.save_interval == 0:
             ckpt_dir = os.path.join(output_dir, "checkpoints")
