@@ -97,6 +97,9 @@ class Config:
     bab_max_num_domains: int = 4096    # cap on the input-box pool size
     bab_split_start_epoch: int = 1     # epoch at which BaB splits begin
     bab_split_end_epoch: int = -1      # last epoch to split (-1 = no upper limit)
+    bab_max_splits_per_epoch: int = -1  # per-epoch cap on splits (-1 = unlimited)
+    bab_split_warmup_epochs: int = 0    # epochs counted as "warmup" (cap differs)
+    bab_split_warmup_per_epoch: int = -1  # warmup-phase per-epoch cap (-1 = use steady)
 
     # ----- Task 6: chunk-consistency regularizer (receding+ctbab only) -----
     # Penalizes MPC-shift mismatch r_k = a_k(x_t) − b_{k-1}(x_{t+1}) for
@@ -128,3 +131,42 @@ class Config:
     # Logging
     log_interval: int = 10
     save_interval: int = 50
+
+    # ===== Taylor linearization (Method 4 / Phase 1) =====
+    use_taylor: bool = False
+    """If True, V_cand-loop m-step unroll uses Taylor first-order linearization
+    at a single anchor (sin/cos cost = O(1) regardless of horizon).
+    K=1 ROI containment and chunk2 anchor remain analytic for soundness."""
+
+    taylor_anchor: str = "x_t"
+    """Taylor anchor placement: 'x_t' (fixed at chunk start, recommended) or
+    'per_step' (re-linearize at each step, m sin/cos calls)."""
+
+    taylor_include_quadratic_residual: bool = True
+    """If True, add a 0.5·dt·(g/l)·(theta-theta_a)^2 over-approximation to
+    theta_dot_next to bound the Taylor remainder. Required for soundness
+    in verification."""
+
+    # ===== Sigma learning (Pattern B) =====
+    sigma_trainable: bool = False
+    """If True, sigma_1..sigma_m become nn.Parameter (positive via softplus).
+    sigma_0 = 1 remains fixed by convention."""
+
+    sigma_param_form: str = "free"
+    """'free' (independent sigma_k via softplus), 'gamma' (sigma_k = gamma^(k-1),
+    1 learnable scalar), or 'monotone' (sigma_k = sigma_{k-1} * sigmoid(delta_k),
+    strictly decreasing). Ignored when sigma_trainable=False."""
+
+    sigma_init: Optional[List[float]] = None
+    """Initial values for sigma_1..sigma_m when sigma_trainable=True. Length
+    must equal horizon. If None and sigma_weights is set, sigma_weights is
+    used. If both None, geometric-gamma initial (sigma_k = gamma^(k-1)) is used."""
+
+    sigma_lr_multiplier: float = 1.0
+    """Multiplier on cfg.lr for the sigma parameter group."""
+
+    sigma_l2: float = 0.0
+    """L2 regularization weight on sigma (applied via optimizer weight_decay)."""
+
+    sigma_freeze_until_epoch_ratio: float = 0.0
+    """Freeze sigma for the first floor(ratio*epochs) epochs. 0 = always trainable."""
