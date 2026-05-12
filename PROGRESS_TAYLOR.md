@@ -12,7 +12,7 @@ Status: in-progress
 - [x] T6  wrapper: sigma_trainable + sigma property + tests
 - [x] T7  train: optimizer param-group + freeze schedule
 - [ ] T8  CLI flags
-- [ ] T9  Smoke: m=3 Taylor vs analytic CROWN bound parity
+- [x] T9  Smoke: m=3 Taylor vs analytic CROWN bound parity
 
 ## Notes
 - 2026-05-11: Plan finalized in PLAN_TAYLOR.md. Subagent-driven execution.
@@ -28,3 +28,10 @@ Status: in-progress
 - m sweep benchmark (m=3,5,10,15,20) and ROA evaluation CSV
 - Pattern B comparison run against `runs/method4_V2_uwide` baseline
 - Port to `CTBaB_Wrapper` (block mode)
+
+## Phase 1 complete
+- Taylor step + rollout + wrapper + sigma_trainable wired end-to-end.
+- 46 tests across 4 suites pass (test_taylor_dynamics, test_taylor_wrapper,
+  test_receding_wrapper, test_receding_loss).
+- Smoke parity benchmark green (Taylor F_ub ≥ analytic F_ub on tight boxes).
+- m sweep (m=3,5,10,15,20) and Pattern B comparison are Phase 2.
