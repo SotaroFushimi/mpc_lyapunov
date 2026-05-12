@@ -11,7 +11,7 @@ Status: in-progress
 - [x] T5  wrapper: Taylor forward + x_1_true override + tests
 - [x] T6  wrapper: sigma_trainable + sigma property + tests
 - [x] T7  train: optimizer param-group + freeze schedule
-- [ ] T8  CLI flags
+- [x] T8  CLI flags (train.py + method2p_recedinghorizon.py + supervise_method2p_bab.py)
 - [x] T9  Smoke: m=3 Taylor vs analytic CROWN bound parity
 
 ## Notes
