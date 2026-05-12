@@ -195,12 +195,26 @@ def rollout(dynamics: nn.Module, x0: torch.Tensor,
         start = k * action_dim
         end = start + action_dim
         u_k = u_flat[:, start:end]  # (batch, action_dim) — 2D slice
+        # When x == x_anchor (k=0 under 'x_t' anchor, or all k under
+        # 'per_step' anchor), Taylor reduces to the analytic step
+        # exactly. We dispatch to step() in that case to avoid
+        # auto_LiRPA tracing (current_x - current_x) as a degenerate
+        # BoundSub between two identical input nodes, which collapses
+        # the CROWN backward bound to size 1 and triggers
+        # "RuntimeError: shape '[B, 1]' is invalid for input of size 1".
         if not use_taylor:
             current_x = dynamics.step(current_x, u_k)
+        elif taylor_anchor == "per_step":
+            # Anchor = current_x at every step ⇒ identically analytic.
+            current_x = dynamics.step(current_x, u_k)
+        elif k == 0:
+            # 'x_t' anchor, first step: current_x is x_0, anchor is x_0.
+            current_x = dynamics.step(current_x, u_k)
         else:
-            anchor_k = x0 if taylor_anchor == "x_t" else current_x
+            # 'x_t' anchor, k >= 1: current_x has drifted from x_0,
+            # Taylor approximation is non-trivial.
             current_x = dynamics.step_taylor(
-                current_x, u_k, anchor_k,
+                current_x, u_k, x0,
                 include_quadratic_residual=include_quadratic_residual,
             )
         traj.append(current_x)
