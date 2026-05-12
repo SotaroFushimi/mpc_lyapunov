@@ -9,7 +9,7 @@ Status: in-progress
 - [x] T3  dynamics: rollout Taylor option + tests
 - [x] T4  config: Taylor + sigma_trainable knobs
 - [x] T5  wrapper: Taylor forward + x_1_true override + tests
-- [ ] T6  wrapper: sigma_trainable + sigma property + tests
+- [x] T6  wrapper: sigma_trainable + sigma property + tests
 - [ ] T7  train: optimizer param-group + freeze schedule
 - [ ] T8  CLI flags
 - [ ] T9  Smoke: m=3 Taylor vs analytic CROWN bound parity
