@@ -1,0 +1,30 @@
+# Taylor Implementation Progress
+
+Plan: [PLAN_TAYLOR.md](PLAN_TAYLOR.md)
+Status: in-progress
+
+## Tasks
+- [x] T1  progress log init
+- [ ] T2  dynamics: Taylor step + tests
+- [ ] T3  dynamics: rollout Taylor option + tests
+- [ ] T4  config: Taylor + sigma_trainable knobs
+- [ ] T5  wrapper: Taylor forward + x_1_true override + tests
+- [ ] T6  wrapper: sigma_trainable + sigma property + tests
+- [ ] T7  train: optimizer param-group + freeze schedule
+- [ ] T8  CLI flags
+- [ ] T9  Smoke: m=3 Taylor vs analytic CROWN bound parity
+
+## Notes
+- 2026-05-11: Plan finalized in PLAN_TAYLOR.md. Subagent-driven execution.
+- Design decisions:
+  - sigma uses m-element convention (sigma_0 = 1 implicit), preserving backwards-compat with existing `sigma_weights=[0.3, 1.5, 1.2]`.
+  - Production wrapper is `RecedingU_Wrapper` (block-mode `CTBaB_Wrapper` is Phase 2).
+  - K=1 ROI containment and chunk2 anchor MUST use analytic `x_1_true = step(x_t, u_0)` regardless of `use_taylor`. Soundness requirement from spec §2.4.
+  - Phase 1 implements `taylor_anchor in {"x_t", "per_step"}`. `"per_step_predicted"` deferred to Phase 2.
+
+## Phase 2 (out of scope this round)
+- `taylor_anchor="per_step_predicted"`
+- Anchor sweep / ablation
+- m sweep benchmark (m=3,5,10,15,20) and ROA evaluation CSV
+- Pattern B comparison run against `runs/method4_V2_uwide` baseline
+- Port to `CTBaB_Wrapper` (block mode)
