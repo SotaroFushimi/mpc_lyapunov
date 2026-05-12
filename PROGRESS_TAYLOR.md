@@ -34,4 +34,18 @@ Status: in-progress
 - 46 tests across 4 suites pass (test_taylor_dynamics, test_taylor_wrapper,
   test_receding_wrapper, test_receding_loss).
 - Smoke parity benchmark green (Taylor F_ub ≥ analytic F_ub on tight boxes).
+- CUDA training launch (m=3 Taylor Pattern A) RUNNING at
+  `runs/method5_V2_uwide_taylor_A/` since 2026-05-12 ~00:00 PDT (8500-epoch
+  cap, saturation eligible from epoch 1500).
 - m sweep (m=3,5,10,15,20) and Pattern B comparison are Phase 2.
+
+### Late-Phase-1 fix
+`dynamics.rollout` dispatches to analytic `step()` whenever
+`x == x_anchor` (k=0 under 'x_t' anchor, all k under 'per_step'). Without
+this, auto_LiRPA's CROWN backward pass collapses `BoundSub(x, x_anchor)`
+to a size-1 bound and crashes with `RuntimeError: shape '[256, 1]' is
+invalid for input of size 1` on CUDA at batch=256 (CPU smoke tests at
+smaller batches slipped past). Math: Taylor at `x = x_anchor` is exactly
+the analytic step, so the dispatch is semantically a no-op. The genuine
+wrap-suppression benefit lives at k>=1 under 'x_t' where current_x has
+drifted from x_0.
