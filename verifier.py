@@ -166,7 +166,11 @@ class RecedingU_Wrapper(nn.Module):
                  state_lower=None, state_upper=None,
                  use_taylor: bool = False,
                  taylor_anchor: str = "x_t",
-                 taylor_include_quadratic_residual: bool = True):
+                 taylor_include_quadratic_residual: bool = True,
+                 sigma_trainable: bool = False,
+                 sigma_param_form: str = "free",
+                 sigma_init=None,
+                 gamma_init: float = 0.95):
         super().__init__()
         self.policy = policy
         self.lyapunov = lyapunov
@@ -178,9 +182,9 @@ class RecedingU_Wrapper(nn.Module):
             f"sigma_weights length ({len(sigma_weights)}) "
             f"must equal horizon ({self.horizon})"
         )
-        self.register_buffer(
-            "sigma_weights",
-            torch.tensor(list(sigma_weights), dtype=torch.float32),
+        self._setup_sigma(
+            sigma_weights, sigma_trainable, sigma_param_form,
+            sigma_init, gamma_init,
         )
 
         if output_format not in ("compact", "ctbab"):
@@ -213,6 +217,75 @@ class RecedingU_Wrapper(nn.Module):
         self.taylor_include_quadratic_residual = bool(
             taylor_include_quadratic_residual
         )
+
+    def _setup_sigma(self, sigma_weights, trainable, form, sigma_init,
+                     gamma_init):
+        """Wire sigma as buffer (frozen) or Parameter (trainable) under one
+        of three parameterizations. sigma_0 = 1 is implicit (no parameter).
+        """
+        import math
+        m = self.horizon
+        if sigma_init is not None:
+            init = torch.as_tensor(list(sigma_init), dtype=torch.float32)
+        elif sigma_weights is not None:
+            init = torch.as_tensor(list(sigma_weights), dtype=torch.float32)
+        else:
+            init = torch.tensor(
+                [gamma_init ** (k - 1) for k in range(1, m + 1)],
+                dtype=torch.float32,
+            )
+        if init.numel() != m:
+            raise ValueError(
+                f"sigma init length {init.numel()} must equal horizon {m}"
+            )
+
+        if not trainable:
+            self.register_buffer("sigma_weights", init)
+            self.sigma_param_form = "buffer"
+            return
+
+        self.sigma_param_form = form
+        if form == "free":
+            raw_init = torch.log(
+                torch.exp(init.clamp(min=1e-8)) - 1.0 + 1e-12
+            )
+            self.sigma_raw = torch.nn.Parameter(raw_init)
+        elif form == "gamma":
+            g0 = float(min(max(gamma_init, 1e-4), 1 - 1e-4))
+            logit_init = torch.tensor(
+                [math.log(g0 / (1 - g0))], dtype=torch.float32,
+            )
+            self.gamma_logit = torch.nn.Parameter(logit_init)
+        elif form == "monotone":
+            ratios = torch.empty(m, dtype=torch.float32)
+            prev = torch.tensor(1.0)
+            for k in range(m):
+                r = (init[k] / prev).clamp(min=1e-4, max=1 - 1e-4)
+                ratios[k] = torch.log(r / (1 - r))
+                prev = init[k]
+            self.sigma_deltas = torch.nn.Parameter(ratios)
+        else:
+            raise ValueError(
+                f"sigma_param_form={form!r} not in {{'free','gamma','monotone'}}"
+            )
+
+    @property
+    def sigma(self):
+        """Resolved sigma vector of length m (sigma_0 = 1 implicit)."""
+        import torch.nn.functional as F
+        if self.sigma_param_form == "buffer":
+            return self.sigma_weights
+        if self.sigma_param_form == "free":
+            return F.softplus(self.sigma_raw)
+        if self.sigma_param_form == "gamma":
+            g = torch.sigmoid(self.gamma_logit).squeeze(0)
+            ks = torch.arange(self.horizon,
+                              device=g.device, dtype=g.dtype)
+            return g ** ks
+        if self.sigma_param_form == "monotone":
+            r = torch.sigmoid(self.sigma_deltas)
+            return torch.cumprod(r, dim=0)
+        raise RuntimeError(self.sigma_param_form)
 
     def _unroll_chunk(self, x0: torch.Tensor, u_flat: torch.Tensor) -> list:
         """Open-loop unroll: returns [x0, x1, ..., x_m] (length m+1).
@@ -258,9 +331,10 @@ class RecedingU_Wrapper(nn.Module):
         states1 = self._unroll_chunk(x, u_flat_1)              # length m+1
 
         V_0 = self.lyapunov(states1[0])
+        sig = self.sigma
         U_t = V_0
         for k in range(1, self.horizon + 1):
-            U_t = U_t + self.sigma_weights[k - 1] * self.lyapunov(states1[k])
+            U_t = U_t + sig[k - 1] * self.lyapunov(states1[k])
 
         # ----- ALWAYS-ANALYTIC x_1 for soundness -----
         # K=1 ROI containment + chunk2 anchor MUST use the true dynamics, not
@@ -274,7 +348,7 @@ class RecedingU_Wrapper(nn.Module):
 
         U_tp1 = self.lyapunov(states2[0])
         for k in range(1, self.horizon + 1):
-            U_tp1 = U_tp1 + self.sigma_weights[k - 1] * self.lyapunov(states2[k])
+            U_tp1 = U_tp1 + sig[k - 1] * self.lyapunov(states2[k])
 
         F_val = U_tp1 - (1.0 - self.kappa) * U_t
 
@@ -342,6 +416,10 @@ def build_models(cfg, device, emit_trajectory: bool = False):
             taylor_anchor=getattr(cfg, "taylor_anchor", "x_t"),
             taylor_include_quadratic_residual=getattr(
                 cfg, "taylor_include_quadratic_residual", True),
+            sigma_trainable=getattr(cfg, "sigma_trainable", False),
+            sigma_param_form=getattr(cfg, "sigma_param_form", "free"),
+            sigma_init=getattr(cfg, "sigma_init", None),
+            gamma_init=getattr(cfg, "gamma", 0.95),
         ).to(device)
     else:
         raise ValueError(

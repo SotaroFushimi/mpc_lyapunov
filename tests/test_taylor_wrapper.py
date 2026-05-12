@@ -98,6 +98,80 @@ def test_taylor_wrapper_ctbab_auto_lirpa_traces():
     assert torch.isfinite(ub).all()
 
 
+def _cfg_sigma(sigma_trainable=False, sigma_param_form="free"):
+    cfg = Config()
+    cfg.horizon = 3
+    cfg.device = "cpu"
+    cfg.mode = "receding"
+    cfg.sigma_weights = [0.3, 1.5, 1.2]
+    cfg.kappa = 0.001
+    cfg.epsilon_inner = 0.05
+    cfg.wrapper_output_format = "compact"
+    cfg.use_taylor = False
+    cfg.taylor_anchor = "x_t"
+    cfg.taylor_include_quadratic_residual = True
+    cfg.sigma_trainable = sigma_trainable
+    cfg.sigma_param_form = sigma_param_form
+    return cfg
+
+
+def test_sigma_trainable_false_is_buffer_not_parameter():
+    """Default mode: sigma is a buffer, not in .parameters()."""
+    cfg = _cfg_sigma(sigma_trainable=False)
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    param_names = [n for n, _ in w.named_parameters()]
+    assert not any("sigma" in n for n in param_names), param_names
+    s = w.sigma
+    assert s.shape == (cfg.horizon,)
+    assert torch.allclose(s, torch.tensor([0.3, 1.5, 1.2]))
+
+
+def test_sigma_trainable_free_creates_softplus_parameter():
+    """sigma_trainable=True, form='free': sigma_raw is a Parameter and
+    softplus(raw_init) reproduces sigma_init."""
+    cfg = _cfg_sigma(sigma_trainable=True, sigma_param_form="free")
+    cfg.sigma_init = [0.3, 1.5, 1.2]
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    param_names = [n for n, _ in w.named_parameters()]
+    assert any("sigma_raw" in n for n in param_names), param_names
+    assert torch.allclose(w.sigma,
+                          torch.tensor([0.3, 1.5, 1.2]), atol=1e-5)
+
+
+def test_sigma_trainable_monotone_decreasing():
+    """form='monotone': sigma_1 >= sigma_2 >= ... >= sigma_m > 0."""
+    cfg = _cfg_sigma(sigma_trainable=True, sigma_param_form="monotone")
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    sig = w.sigma
+    for k in range(len(sig) - 1):
+        assert sig[k].item() >= sig[k + 1].item() - 1e-6
+        assert sig[k].item() > 0
+
+
+def test_sigma_trainable_gamma_one_logit_param():
+    """form='gamma': exactly one learnable scalar (gamma_logit)."""
+    cfg = _cfg_sigma(sigma_trainable=True, sigma_param_form="gamma")
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    sigma_params = [(n, p) for n, p in w.named_parameters()
+                    if "gamma_logit" in n or "sigma_raw" in n
+                    or "sigma_deltas" in n]
+    assert len(sigma_params) == 1
+    assert sigma_params[0][0].endswith("gamma_logit")
+    assert sigma_params[0][1].numel() == 1
+
+
+def test_sigma_gradient_flows_through_forward():
+    """Backprop through wrapper output to sigma produces a non-None grad."""
+    cfg = _cfg_sigma(sigma_trainable=True, sigma_param_form="free")
+    p, l, d, w = build_models(cfg, torch.device("cpu"))
+    x = torch.randn(8, 2)
+    out = w(x)
+    out.sum().backward()
+    assert w.sigma_raw.grad is not None
+    assert not torch.allclose(w.sigma_raw.grad,
+                              torch.zeros_like(w.sigma_raw.grad))
+
+
 def _run():
     tests = [
         test_taylor_off_matches_legacy_compact,
@@ -105,6 +179,11 @@ def _run():
         test_taylor_on_forward_near_origin_matches_analytic_within_residual,
         test_taylor_wrapper_auto_lirpa_traces,
         test_taylor_wrapper_ctbab_auto_lirpa_traces,
+        test_sigma_trainable_false_is_buffer_not_parameter,
+        test_sigma_trainable_free_creates_softplus_parameter,
+        test_sigma_trainable_monotone_decreasing,
+        test_sigma_trainable_gamma_one_logit_param,
+        test_sigma_gradient_flows_through_forward,
     ]
     n_pass = n_fail = 0
     for t in tests:
