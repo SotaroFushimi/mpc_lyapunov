@@ -109,6 +109,71 @@ def test_step_taylor_no_inplace_ops():
     assert x.grad is not None
 
 
+def test_rollout_use_taylor_false_unchanged():
+    """With use_taylor=False, rollout matches the original analytic path."""
+    from dynamics import rollout
+    dyn = _dyn()
+    x0 = torch.tensor([[0.2, 0.1], [-0.3, 0.0]])
+    u_flat = torch.tensor([[0.1, -0.05, 0.0], [0.0, 0.1, 0.2]])
+    traj_new = rollout(dyn, x0, u_flat, action_dim=1, horizon=3,
+                       use_taylor=False)
+    traj_ref = [x0]
+    cur = x0
+    for k in range(3):
+        cur = dyn.step(cur, u_flat[:, k:k + 1])
+        traj_ref.append(cur)
+    for a, b in zip(traj_new, traj_ref):
+        assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_rollout_taylor_anchor_xt_uses_one_sincos():
+    """Taylor rollout with anchor='x_t': step k uses anchor=x_0."""
+    from dynamics import rollout
+    dyn = _dyn()
+    x0 = torch.tensor([[0.3, 0.1]])
+    u_flat = torch.tensor([[0.0, 0.0, 0.0]])
+    traj = rollout(dyn, x0, u_flat, action_dim=1, horizon=3,
+                   use_taylor=True, taylor_anchor="x_t",
+                   include_quadratic_residual=False)
+    assert len(traj) == 4
+    expected_x1 = dyn.step_taylor(x0, u_flat[:, 0:1], x_anchor=x0,
+                                  include_quadratic_residual=False)
+    assert torch.allclose(traj[1], expected_x1, atol=1e-6)
+    expected_x2 = dyn.step_taylor(traj[1], u_flat[:, 1:2], x_anchor=x0,
+                                  include_quadratic_residual=False)
+    assert torch.allclose(traj[2], expected_x2, atol=1e-6)
+
+
+def test_rollout_taylor_anchor_unknown_raises():
+    """Bad anchor name raises ValueError."""
+    from dynamics import rollout
+    dyn = _dyn()
+    x0 = torch.zeros(1, 2)
+    u_flat = torch.zeros(1, 3)
+    try:
+        rollout(dyn, x0, u_flat, action_dim=1, horizon=3,
+                use_taylor=True, taylor_anchor="bogus")
+    except ValueError as e:
+        assert "bogus" in str(e)
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_rollout_taylor_error_bounded_by_dt_squared_per_step():
+    """For dt=0.05 and anchor='x_t', m-step Taylor error stays < 0.05."""
+    from dynamics import rollout
+    dyn = _dyn()
+    x0 = torch.tensor([[0.3, 0.1]])
+    u_flat = torch.tensor([[0.05, -0.05, 0.0]])
+    traj_a = rollout(dyn, x0, u_flat, action_dim=1, horizon=3,
+                     use_taylor=False)
+    traj_t = rollout(dyn, x0, u_flat, action_dim=1, horizon=3,
+                     use_taylor=True, taylor_anchor="x_t",
+                     include_quadratic_residual=False)
+    err_m = (traj_a[-1] - traj_t[-1]).norm().item()
+    assert err_m < 0.05, f"m-step Taylor error {err_m} too large"
+
+
 def _run():
     tests = [
         test_h_at_matches_continuous_dynamics,
@@ -117,6 +182,10 @@ def _run():
         test_step_taylor_error_scales_quadratically_away_from_anchor,
         test_step_taylor_quadratic_residual_bounds_true_dynamics,
         test_step_taylor_no_inplace_ops,
+        test_rollout_use_taylor_false_unchanged,
+        test_rollout_taylor_anchor_xt_uses_one_sincos,
+        test_rollout_taylor_anchor_unknown_raises,
+        test_rollout_taylor_error_bounded_by_dt_squared_per_step,
     ]
     n_pass = n_fail = 0
     for t in tests:

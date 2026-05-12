@@ -141,7 +141,10 @@ class InvertedPendulumDynamics(nn.Module):
 
 
 def rollout(dynamics: nn.Module, x0: torch.Tensor,
-            u_flat: torch.Tensor, action_dim: int, horizon: int) -> list:
+            u_flat: torch.Tensor, action_dim: int, horizon: int,
+            use_taylor: bool = False,
+            taylor_anchor: str = "x_t",
+            include_quadratic_residual: bool = True) -> list:
     """
     Unroll dynamics for m steps using pre-computed flat action sequence.
 
@@ -149,11 +152,19 @@ def rollout(dynamics: nn.Module, x0: torch.Tensor,
     u_flat is already produced by MPCPolicyNet in a single forward pass.
 
     Args:
-        dynamics:   Module with .step(x, u) -> x_next
+        dynamics:   Module with .step(x, u) -> x_next and (when use_taylor=True)
+                    .step_taylor(x, u, x_anchor, include_quadratic_residual).
         x0:         (batch, state_dim)
         u_flat:     (batch, horizon * action_dim)  flat output from MPCPolicyNet
         action_dim: Dimension of each action.
         horizon:    Number of prediction steps.
+        use_taylor: If False, fall back to analytic step (legacy behaviour).
+        taylor_anchor:
+            "x_t"      — anchor fixed at x_0 for all m steps (1 sin/cos
+                         pair regardless of m).
+            "per_step" — anchor = current_x (m sin/cos pairs).
+        include_quadratic_residual:
+            Forwarded to dynamics.step_taylor; ignored when use_taylor=False.
 
     Returns:
         trajectory: list of (batch, state_dim) tensors, length horizon + 1
@@ -161,12 +172,24 @@ def rollout(dynamics: nn.Module, x0: torch.Tensor,
                     Returned as list (not stacked) to avoid torch.stack which
                     is problematic for auto_LiRPA bound propagation.
     """
+    if use_taylor and taylor_anchor not in ("x_t", "per_step"):
+        raise ValueError(
+            f"taylor_anchor={taylor_anchor!r} not in {{'x_t','per_step'}}"
+        )
+
     traj = [x0]
     current_x = x0
     for k in range(horizon):
         start = k * action_dim
         end = start + action_dim
         u_k = u_flat[:, start:end]  # (batch, action_dim) — 2D slice
-        current_x = dynamics.step(current_x, u_k)
+        if not use_taylor:
+            current_x = dynamics.step(current_x, u_k)
+        else:
+            anchor_k = x0 if taylor_anchor == "x_t" else current_x
+            current_x = dynamics.step_taylor(
+                current_x, u_k, anchor_k,
+                include_quadratic_residual=include_quadratic_residual,
+            )
         traj.append(current_x)
     return traj
